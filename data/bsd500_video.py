@@ -135,6 +135,7 @@ def sample_bsd500_clips(
     rotation_range_deg: tuple[float, float] = (50.0, 360.0),
     enlarged_patch_size: int | None = None,
     mask: np.ndarray | None = None,
+    supersample_factor: int = config.BSD500_SUPER_SAMPLE_FACTOR,
 ) -> np.ndarray:
     """Sample random synthetic video clips ``(n_clips, T, P, P)`` from stills.
 
@@ -150,8 +151,7 @@ def sample_bsd500_clips(
     ----------
     rotation_range_deg
         ``(min_deg, max_deg)`` total rotation angle range in degrees, sampled
-        uniformly per clip. Default ``(50.0, 360.0)``. Pass ``(360.0, 360.0)``
-        to restore the previous fixed full-360° behaviour.
+        uniformly per clip. Default ``(50.0, 360.0)``.
     enlarged_patch_size
         If set and larger than ``patch_size``, an enlarged patch of this size is
         extracted, rotated about its centre, and the central ``patch_size``×``patch_size``
@@ -162,6 +162,11 @@ def sample_bsd500_clips(
     mask
         Optional binary ``(patch_size, patch_size)`` mask applied to every frame
         of every clip (element-wise). Used for circular masking of training data.
+    supersample_factor
+        Subpixel supersampling factor. Each output pixel is sampled at ``S×S``
+        subpixel locations (``S`` = supersample_factor) within the pixel, each
+        subpixel is bilinearly sampled from the original still image, and the
+        results are averaged.
 
     Returns
     -------
@@ -199,6 +204,12 @@ def sample_bsd500_clips(
         raise ValueError(
             f"rotation_range_deg max ({rot_max}) must be >= min ({rot_min})."
         )
+
+    if not isinstance(supersample_factor, (int, np.integer)) or supersample_factor < 1:
+        raise ValueError(
+            f"supersample_factor must be an integer >= 1, got {supersample_factor!r}."
+        )
+    supersample_factor = int(supersample_factor)
 
     n_images, height, width = images.shape
     if effective_patch_size > height - margins.top - margins.bottom:
@@ -261,10 +272,20 @@ def sample_bsd500_clips(
         angle_rad = torch.deg2rad(angles)
         c = torch.cos(angle_rad)[:, :, None, None]
         s = torch.sin(angle_rad)[:, :, None, None]
-        c_dyy = c * dyy[None, None, :, :]
-        s_dxx = s * dxx[None, None, :, :]
-        c_dxx = c * dxx[None, None, :, :]
-        s_dyy = s * dyy[None, None, :, :]
+
+        delta = (
+            torch.arange(
+                supersample_factor, dtype=torch.float64, device=device
+            )
+            + 0.5
+        ) / supersample_factor - 0.5
+        dj, dk = torch.meshgrid(delta, delta, indexing="ij")
+        dyy_exp = dyy[..., None, None] + dj[None, None, :, :]
+        dxx_exp = dxx[..., None, None] + dk[None, None, :, :]
+        c_dyy = c[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
+        s_dxx = s[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+        c_dxx = c[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+        s_dyy = s[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
 
         eff = effective_patch_size
         clips = torch.empty(
@@ -281,7 +302,15 @@ def sample_bsd500_clips(
             off_x = c_dxx[i] - d * s_dyy[i]
             src_y = oy + half + off_y
             src_x = ox + half + off_x
-            rotated = _bilinear_sample_torch(img, src_y, src_x)
+            T_dim = src_y.shape[0]
+            E_dim = src_y.shape[1]
+            S_dim = supersample_factor
+            src_y_flat = src_y.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
+            src_x_flat = src_x.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
+            rotated = _bilinear_sample_torch(img, src_y_flat, src_x_flat)
+            rotated = rotated.reshape(
+                T_dim, E_dim, E_dim, S_dim, S_dim
+            ).mean(dim=(-1, -2))
             if eff > patch_size:
                 start = (eff - patch_size) // 2
                 rotated = rotated[
@@ -305,12 +334,15 @@ def sample_bsd500_clips(
     angle_rad = np.deg2rad(angles)                                                     # (n_clips, T)
     c = np.cos(angle_rad)[:, :, None, None]                                            # (n_clips, T, 1, 1)
     s = np.sin(angle_rad)[:, :, None, None]                                            # (n_clips, T, 1, 1)
-    # Direction-independent component tables (n_clips, T, E, E). Combining with
-    # the per-clip sign d yields R(d * theta): d=+1 clockwise, d=-1 anti-clockwise.
-    c_dyy = c * dyy[None, None, :, :]
-    s_dxx = s * dxx[None, None, :, :]
-    c_dxx = c * dxx[None, None, :, :]
-    s_dyy = s * dyy[None, None, :, :]
+
+    delta = (np.arange(supersample_factor, dtype=np.float64) + 0.5) / supersample_factor - 0.5
+    dj, dk = np.meshgrid(delta, delta, indexing="ij")
+    dyy_exp = dyy[..., None, None] + dj[None, None, :, :]
+    dxx_exp = dxx[..., None, None] + dk[None, None, :, :]
+    c_dyy = c[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
+    s_dxx = s[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+    c_dxx = c[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+    s_dyy = s[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
 
     eff = effective_patch_size
     clips = np.empty((n_clips, clip_length, patch_size, patch_size), dtype=np.float32)
@@ -319,13 +351,17 @@ def sample_bsd500_clips(
         oy = int(y0[i])
         ox = int(x0[i])
         d = float(direction[i])
-        # Per-clip rotation offsets: R(d * theta_i) applied to (dy, dx).
         off_y = c_dyy[i] + d * s_dxx[i]
         off_x = c_dxx[i] - d * s_dyy[i]
-        # src_y/src_x: (T, E, E) source coords for every patch pixel, every frame.
         src_y = oy + half + off_y
         src_x = ox + half + off_x
-        rotated = _bilinear_sample(img, src_y, src_x)
+        T_dim = src_y.shape[0]
+        E_dim = src_y.shape[1]
+        S_dim = supersample_factor
+        src_y_flat = src_y.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
+        src_x_flat = src_x.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
+        rotated = _bilinear_sample(img, src_y_flat, src_x_flat)
+        rotated = rotated.reshape(T_dim, E_dim, E_dim, S_dim, S_dim).mean(axis=(-1, -2))
         if eff > patch_size:
             start = (eff - patch_size) // 2
             rotated = rotated[
@@ -372,6 +408,7 @@ class BSD500ClipStream:
         rotation_range_deg: tuple[float, float] = (50.0, 360.0),
         enlarged_patch_size: int | None = None,
         mask: np.ndarray | None = None,
+        supersample_factor: int = config.BSD500_SUPER_SAMPLE_FACTOR,
     ) -> None:
         if isinstance(images, (str, Path)):
             images = images_to_array(images, size=image_size)
@@ -407,6 +444,7 @@ class BSD500ClipStream:
             int(enlarged_patch_size) if enlarged_patch_size is not None else None
         )
         self.mask = mask
+        self.supersample_factor = int(supersample_factor)
 
     def sample_raw_batch(self, n_clips: int | None = None) -> np.ndarray | Tensor:
         """Return ``(B, T, patch, patch)`` raw clips (CPU or CUDA tensor)."""
@@ -423,6 +461,7 @@ class BSD500ClipStream:
             rotation_range_deg=self.rotation_range_deg,
             enlarged_patch_size=self.enlarged_patch_size,
             mask=self.mask,
+            supersample_factor=self.supersample_factor,
         )
 
     def sample_batch(self, n_clips: int | None = None) -> Tensor:
