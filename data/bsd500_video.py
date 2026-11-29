@@ -121,12 +121,11 @@ def sample_bsd500_clips(
 
     Rotation happens at sampling time. Each clip picks one still, a random PxP
     patch origin within the margins, a single rotation direction (``+1``
-    clockwise or ``-1`` anti-clockwise), and a single total rotation angle
-    sampled uniformly from ``rotation_range_deg``. The full image is rotated
-    about the patch centre by ``d * t * (angle / clip_length)`` degrees per
-    frame, where ``d`` is the clip's fixed direction and ``angle`` is its fixed
-    total angle, then the PxP patch is cropped - so every frame of a video
-    rotates the same way.
+    clockwise or ``-1`` anti-clockwise), and a single total rotation angle sampled
+    uniformly from ``rotation_range_deg``. The full image is rotated about the patch
+    centre by ``d * t * (angle / clip_length)`` degrees per frame, where ``d`` is
+    the clip's fixed direction and ``angle`` is its fixed total angle, then the
+    PxP patch is cropped - so every frame of a video rotates the same way.
 
     Parameters
     ----------

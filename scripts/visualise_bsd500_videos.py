@@ -1,9 +1,8 @@
 """Visualise randomly sampled synthetic BSD500 rotation videos.
 
 Samples random clips from BSD500 stills (via ``data.sample_bsd500_clips``) and
-saves a frame-grid PNG so you can inspect the generated rotation motion.
-Optionally also saves an animated GIF of all sampled clips rotating through
-their frames.
+saves a frame-grid PNG so you can inspect the generated rotation motion. Optionally
+also saves an animated GIF of all sampled clips rotating through their frames.
 
 Rotation happens at sampling time - no stored chunk files are required.
 

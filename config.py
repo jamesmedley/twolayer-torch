@@ -42,7 +42,8 @@ WHITENING_PATCHES_PER_CROP = 20
 # ---------------------------------------------------------------------------
 LAYER1_N_FEATURES = 1024
 LAYER1_LAMBDA_A = 10.0          # Cauchy sparsity weight
-LAYER1_BETA_A = 0.5             # slowness weight (energy uses an extra 0.5)
+LAYER1_BETA_A = 0.5             # adjacent-frame slowness weight (energy uses an extra 0.5)
+LAYER1_LAMBDA_INV = 2000.0         # all-pairs amplitude consistency weight
 LAYER1_SIGMA_SP_A = 0.4         # Cauchy sparsity scale
 LAYER1_A_THRESH = math.exp(-4)  # amplitude threshold for log-amplitude
 LAYER1_SWAP_REAL_IMAG = True  # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
@@ -66,8 +67,8 @@ LAYER1_INFER_CONV_TOL = 1e-4
 # ---------------------------------------------------------------------------
 # Layer 1 training
 # ---------------------------------------------------------------------------
-LAYER1_EPOCHS = 80
-LAYER1_ANNEAL_EPOCHS = 20
+LAYER1_EPOCHS = 200
+LAYER1_ANNEAL_EPOCHS = 40
 LAYER1_TRIALS_PER_EPOCH = 1000  # clips sampled and basis updates per epoch
 LAYER1_BATCH_SIZE = 64          # clips per batched inference call; one basis update per batch
 LAYER1_ETA = 1e-4
@@ -114,7 +115,7 @@ LAYER2_EPOCHS = 40
 LAYER2_ANNEAL_EPOCHS = 10
 LAYER2_TRIALS_PER_EPOCH = 1000
 LAYER2_BATCH_SIZE = 64          # clips per batched inference call; one basis update per batch
-LAYER2_ETA = 1e-4
+LAYER2_ETA = 2e-3
 LAYER2_ETA_TARGET = 0.05
 LAYER2_ETA_ANNEAL_FACTOR = 0.25
 LAYER2_LOG_EVERY = 100

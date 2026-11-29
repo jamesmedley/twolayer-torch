@@ -134,6 +134,22 @@ def _parse_args() -> argparse.Namespace:
         "(default 50 360). Pass 360 360 for the previous fixed full-360 behaviour.",
     )
     parser.add_argument(
+        "--all-pairs-amplitude-consistency",
+        action="store_true",
+        help="Replace the adjacent-frame amplitude slowness penalty with the "
+        "all-pairs amplitude consistency (within-video amplitude variance) "
+        "penalty, weighted by --lambda-inv (Experiment 1). Default off: "
+        "existing slowness behaviour is unchanged.",
+    )
+    parser.add_argument(
+        "--lambda-inv",
+        type=float,
+        default=config.LAYER1_LAMBDA_INV,
+        help="Weight for the all-pairs amplitude consistency penalty. Only "
+        "applies when --all-pairs-amplitude-consistency is set "
+        f"(default {config.LAYER1_LAMBDA_INV}).",
+    )
+    parser.add_argument(
         "--num-patches",
         type=int,
         default=None,
@@ -209,7 +225,7 @@ def _save_checkpoint(
     model: Layer1,
     eta: float,
     next_epoch_index: int,
-    energy_history: list[float],
+    energy_history: list[tuple[float, float, float, float]],
     data_rng: np.random.Generator,
     layer_config: Layer1Config,
     whitening,
@@ -346,7 +362,10 @@ def main() -> None:
             "Expected either .npy stills (BSD500) or vid075-chunks/ (natural movies)."
         )
 
-    layer_config = Layer1Config()
+    layer_config = Layer1Config(
+        all_pairs_amplitude_consistency=args.all_pairs_amplitude_consistency,
+        lambda_inv=args.lambda_inv,
+    )
     model = Layer1(
         n_input_dims=whitening.M,
         config=layer_config,
@@ -357,7 +376,7 @@ def main() -> None:
 
     eta = float(args.eta)
     start_epoch = 0
-    energy_history: list[float] = []
+    energy_history: list[tuple[float, float, float, float]] = []
 
     if args.init_a is not None:
         _load_basis(model, args.init_a)
@@ -421,6 +440,13 @@ def main() -> None:
         f"functions: {n_updates} updates/epoch in {n_batches} inference "
         f"batches, {len(epoch_schedule)} epochs."
     )
+    if args.all_pairs_amplitude_consistency:
+        print(
+            f"Amplitude consistency mode: all-pairs variance penalty, "
+            f"lambda_inv={args.lambda_inv}."
+        )
+    else:
+        print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
 
     start_time = time.perf_counter()
 
@@ -445,17 +471,22 @@ def main() -> None:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
 
             # Per-clip energies at the batch-start basis (before any update),
-            # for logging only.
+            # for logging only. Each entry is (total, recon, sparse, slow)
+            # per clip-frame.
             with torch.no_grad():
-                batch_energies = [
-                    float(
-                        model.energy(
-                            x[i : i + 1], a[i : i + 1], phi[i : i + 1]
-                        ).item()
+                batch_energies = []
+                for i in range(n_in_batch):
+                    terms = model.terms(
+                        x[i : i + 1], a[i : i + 1], phi[i : i + 1]
                     )
-                    / T
-                    for i in range(n_in_batch)
-                ]
+                    batch_energies.append(
+                        (
+                            float(terms.energy.item()) / T,
+                            float(terms.e_recon.item()) / T,
+                            float(terms.e_sparse.item()) / T,
+                            float(terms.e_slow.item()) / T,
+                        )
+                    )
 
             # Fully batched update: one gradient summed over B*T and one basis
             # step per batch, with a single swap per batch after the gradient
@@ -470,10 +501,10 @@ def main() -> None:
             else:
                 eta *= 1.02
 
-            batch_mean_energy = sum(batch_energies) / len(batch_energies)
+            batch_mean_energy = sum(e[0] for e in batch_energies) / len(batch_energies)
             for e in batch_energies:
                 energy_history.append(e)
-                epoch_energies.append(e)
+                epoch_energies.append(e[0])
 
             trial_before = trial
             trial += n_in_batch

@@ -7,8 +7,20 @@ whitened clip ``x`` of shape ``(B, T, M)`` and coefficients ``a, phi`` of shape
     z      = a * exp(i phi)
     x_hat  = Re(A @ z*)
     E      = 0.5 * sum(noise_weights * (x - x_hat)^2)
-           + lambda_a * sum(log(1 + (a / sigma_a)^2))
-           + beta_a * sum((a[t+1] - a[t])^2)
+            + lambda_a * sum(log(1 + (a / sigma_a)^2))
+            + beta_a * sum((a[t+1] - a[t])^2)           # adjacent-frame slowness
+
+    When ``Layer1Config.all_pairs_amplitude_consistency`` is True, the
+    adjacent-frame slowness term is replaced by the all-pairs amplitude
+    consistency penalty:
+
+        E_slow = lambda_inv * (2/T) * sum_i sum_t (a_i(t) - mean_i a_i)^2
+
+    which is equivalent to (1/T**2) * sum_t sum_s sum_i (a_i(t) - a_i(s))**2.
+    The basis gradient is unchanged (it depends only on the reconstruction
+    residual), while the coefficient gradient uses the matching penalty
+    derivative. ``infer_lbfgs`` differentiates ``energy`` via autograd and needs
+    no manual change.
 
 The module owns ``A`` as two real parameters (``A_real`` and ``A_imag``) so it
 works naturally with PyTorch optimisers and devices; the complex basis is
@@ -33,6 +45,7 @@ from config import (
     LAYER1_INFER_ITERS,
     LAYER1_INFER_CONV_TOL,
     LAYER1_LAMBDA_A,
+    LAYER1_LAMBDA_INV,
     LAYER1_NATURAL_GRADIENT,
     LAYER1_N_FEATURES,
     LAYER1_RESET_PHASE_ON_NEGATIVE_A,
@@ -54,7 +67,9 @@ class Layer1Config:
 
     n_features: int = LAYER1_N_FEATURES  # number of basis functions in A
     lambda_a: float = LAYER1_LAMBDA_A  # sparsity term weight
-    beta_a: float = LAYER1_BETA_A  # slowness term weight
+    beta_a: float = LAYER1_BETA_A  # adjacent-frame slowness term weight
+    lambda_inv: float = LAYER1_LAMBDA_INV  # all-pairs amplitude consistency weight
+    all_pairs_amplitude_consistency: bool = False  # replace slowness with variance penalty
     sigma_sp_a: float = LAYER1_SIGMA_SP_A  # cauchy sparsity scale
     a_thresh: float = LAYER1_A_THRESH  # amplitude threshold for log-amplitude
 
@@ -321,10 +336,16 @@ class Layer1(nn.Module):
             self.config.lambda_a
             * ops.cauchy_penalty(a, self.config.sigma_sp_a).sum()
         )
-        e_slow = (
-            self.config.beta_a
-            * ops.slowness_penalty(a).sum()
-        )
+        if self.config.all_pairs_amplitude_consistency:
+            e_slow = (
+                self.config.lambda_inv
+                * ops.amplitude_consistency_penalty(a).sum()
+            )
+        else:
+            e_slow = (
+                self.config.beta_a
+                * ops.slowness_penalty(a).sum()
+            )
 
         return Layer1Terms(
             reconstruction=reconstruction,
@@ -365,9 +386,11 @@ class Layer1(nn.Module):
             -b.real
             + self.config.lambda_a
             * ops.cauchy_penalty_grad(a, self.config.sigma_sp_a)
-            + self.config.beta_a
-            * ops.slowness_penalty_grad(a)
         )
+        if self.config.all_pairs_amplitude_consistency:
+            grad_a = grad_a + self.config.lambda_inv * ops.amplitude_consistency_penalty_grad(a)
+        else:
+            grad_a = grad_a + self.config.beta_a * ops.slowness_penalty_grad(a)
 
         if natural_gradient:
             grad_phi = -b.imag

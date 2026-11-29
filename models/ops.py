@@ -84,6 +84,36 @@ def slowness_penalty_grad(t: Tensor, time_dim: int = -2) -> Tensor:
 
 
 # ---------------------------------------------------------------------------
+# All-pairs amplitude consistency along time
+# ---------------------------------------------------------------------------
+def amplitude_consistency_penalty(a: Tensor, time_dim: int = -2) -> Tensor:
+    """Per-element within-video amplitude variance ``(2/T) * (a - mean_a)**2``.
+
+    Equivalent to the all-pairs amplitude consistency
+    ``(1/T**2) * sum_t sum_s (a(t) - a(s))**2`` (Eq. 1 of Experiment 1).
+    Returns shape matching ``a``; summing over all dims gives the scalar Linv.
+    """
+    n_time = a.size(time_dim)
+    if n_time < 2:
+        return a.new_zeros(a.shape)
+    mean_a = a.mean(dim=time_dim, keepdim=True)
+    return (2.0 / n_time) * (a - mean_a).square()
+
+
+def amplitude_consistency_penalty_grad(a: Tensor, time_dim: int = -2) -> Tensor:
+    """Gradient of the summed amplitude-consistency penalty w.r.t. ``a``.
+
+    Returns ``(4/T) * (a - mean_a)``, matching :func:`slowness_penalty_grad`'s
+    convention of differentiating the summed penalty.
+    """
+    n_time = a.size(time_dim)
+    if n_time < 2:
+        return torch.zeros_like(a)
+    mean_a = a.mean(dim=time_dim, keepdim=True)
+    return (4.0 / n_time) * (a - mean_a)
+
+
+# ---------------------------------------------------------------------------
 # Basis normalisation and initialisation
 # ---------------------------------------------------------------------------
 def normalise_complex_basis(A: Tensor, eps: float = 1e-12) -> Tensor:
@@ -222,6 +252,8 @@ __all__ = [
     "laplace_penalty_grad",
     "slowness_penalty",
     "slowness_penalty_grad",
+    "amplitude_consistency_penalty",
+    "amplitude_consistency_penalty_grad",
     "normalise_complex_basis",
     "normalise_real_basis",
     "init_real_basis",
