@@ -43,7 +43,7 @@ WHITENING_PATCHES_PER_CROP = 20
 LAYER1_N_FEATURES = 1024
 LAYER1_LAMBDA_A = 10.0          # Cauchy sparsity weight
 LAYER1_BETA_A = 0.5             # adjacent-frame slowness weight (energy uses an extra 0.5)
-LAYER1_LAMBDA_INV = 2000.0         # all-pairs amplitude consistency weight
+LAYER1_LAMBDA_INV = 10000.0         # all-pairs amplitude consistency weight
 LAYER1_SIGMA_SP_A = 0.4         # Cauchy sparsity scale
 LAYER1_A_THRESH = math.exp(-4)  # amplitude threshold for log-amplitude
 LAYER1_SWAP_REAL_IMAG = True  # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
@@ -77,6 +77,13 @@ LAYER1_ETA_ANNEAL_FACTOR = 0.25
 LAYER1_LOG_EVERY = 100
 LAYER1_SAVE_EVERY = 1
 SEED = 42
+
+# ---------------------------------------------------------------------------
+# Circular mask (BSD500 only)
+# ---------------------------------------------------------------------------
+LAYER1_CIRCULAR_MASK = False
+LAYER1_MASK_RADIUS = 15.0        # pixels; R=15 for 32x32 patch
+LAYER1_MASK_PADDING = 10         # enlarged patch = PATCH_SIZE + MASK_PADDING
 
 # ---------------------------------------------------------------------------
 # Layer 2: form (amplitude, B) and motion (phase-transition, D)

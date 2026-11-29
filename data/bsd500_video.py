@@ -107,6 +107,23 @@ def _bilinear_sample_torch(image: Tensor, sy: Tensor, sx: Tensor) -> Tensor:
     return out[0, 0].reshape(T, P, P)
 
 
+def make_circular_mask(patch_size: int, radius: float) -> np.ndarray:
+    """Binary circular mask ``(patch_size, patch_size)``.
+
+    Returns ``1`` inside the circle of ``radius`` centred on the patch and
+    ``0`` outside. Coordinates are relative to the patch centre ``(p-1)/2``.
+    """
+    if patch_size <= 0:
+        raise ValueError(f"patch_size must be positive, got {patch_size}.")
+    half = (patch_size - 1) / 2.0
+    dy = np.arange(patch_size, dtype=np.float64) - half
+    dx = np.arange(patch_size, dtype=np.float64) - half
+    dyy, dxx = np.meshgrid(dy, dx, indexing="ij")
+    r2 = dyy * dyy + dxx * dxx
+    mask = (r2 <= radius * radius).astype(np.float32)
+    return mask
+
+
 def sample_bsd500_clips(
     images: np.ndarray,
     n_clips: int,
@@ -116,10 +133,12 @@ def sample_bsd500_clips(
     *,
     margins: BSD500CropMargins | None = None,
     rotation_range_deg: tuple[float, float] = (50.0, 360.0),
+    enlarged_patch_size: int | None = None,
+    mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Sample random synthetic video clips ``(n_clips, T, P, P)`` from stills.
 
-    Rotation happens at sampling time. Each clip picks one still, a random PxP
+    Rotation happens at sampling time. Each clip picks one still, a random
     patch origin within the margins, a single rotation direction (``+1``
     clockwise or ``-1`` anti-clockwise), and a single total rotation angle sampled
     uniformly from ``rotation_range_deg``. The full image is rotated about the patch
@@ -133,6 +152,16 @@ def sample_bsd500_clips(
         ``(min_deg, max_deg)`` total rotation angle range in degrees, sampled
         uniformly per clip. Default ``(50.0, 360.0)``. Pass ``(360.0, 360.0)``
         to restore the previous fixed full-360° behaviour.
+    enlarged_patch_size
+        If set and larger than ``patch_size``, an enlarged patch of this size is
+        extracted, rotated about its centre, and the central ``patch_size``×``patch_size``
+        region is cropped from each rotated frame. This provides surrounding
+        image content so rotations do not introduce artificial padding inside the
+        region of interest. If ``None`` or ``<= patch_size``, the original
+        ``patch_size``-patch extraction is used unchanged.
+    mask
+        Optional binary ``(patch_size, patch_size)`` mask applied to every frame
+        of every clip (element-wise). Used for circular masking of training data.
 
     Returns
     -------
@@ -154,6 +183,15 @@ def sample_bsd500_clips(
     if patch_size <= 0:
         raise ValueError(f"patch_size must be positive, got {patch_size}.")
 
+    effective_patch_size = patch_size
+    if enlarged_patch_size is not None:
+        effective_patch_size = int(enlarged_patch_size)
+        if effective_patch_size < patch_size:
+            raise ValueError(
+                f"enlarged_patch_size={effective_patch_size} must be >= "
+                f"patch_size={patch_size}."
+            )
+
     rot_min, rot_max = float(rotation_range_deg[0]), float(rotation_range_deg[1])
     if rot_min < 0.0:
         raise ValueError(f"rotation_range_deg min must be >= 0, got {rot_min}.")
@@ -163,15 +201,15 @@ def sample_bsd500_clips(
         )
 
     n_images, height, width = images.shape
-    if patch_size > height - margins.top - margins.bottom:
+    if effective_patch_size > height - margins.top - margins.bottom:
         raise ValueError(
-            f"patch_size={patch_size} does not fit cropped height "
-            f"({height} - {margins.top} - {margins.bottom})."
+            f"effective_patch_size={effective_patch_size} does not fit "
+            f"cropped height ({height} - {margins.top} - {margins.bottom})."
         )
-    if patch_size > width - margins.left - margins.right:
+    if effective_patch_size > width - margins.left - margins.right:
         raise ValueError(
-            f"patch_size={patch_size} does not fit cropped width "
-            f"({width} - {margins.left} - {margins.right})."
+            f"effective_patch_size={effective_patch_size} does not fit "
+            f"cropped width ({width} - {margins.left} - {margins.right})."
         )
     if n_clips == 0:
         return np.empty(
@@ -181,12 +219,12 @@ def sample_bsd500_clips(
     img_idx = rng.integers(0, n_images, size=n_clips)
     y0 = rng.integers(
         margins.top,
-        height - margins.bottom - patch_size + 1,
+        height - margins.bottom - effective_patch_size + 1,
         size=n_clips,
     )
     x0 = rng.integers(
         margins.left,
-        width - margins.right - patch_size + 1,
+        width - margins.right - effective_patch_size + 1,
         size=n_clips,
     )
 
@@ -207,9 +245,13 @@ def sample_bsd500_clips(
         direction_t = torch.from_numpy(direction).to(device)
         step_deg_t = torch.from_numpy(step_deg).to(device)
 
-        half = (patch_size - 1) / 2.0
-        dy = torch.arange(patch_size, dtype=torch.float64, device=device) - half
-        dx = torch.arange(patch_size, dtype=torch.float64, device=device) - half
+        half = (effective_patch_size - 1) / 2.0
+        dy = torch.arange(
+            effective_patch_size, dtype=torch.float64, device=device
+        ) - half
+        dx = torch.arange(
+            effective_patch_size, dtype=torch.float64, device=device
+        ) - half
         dyy, dxx = torch.meshgrid(dy, dx, indexing="ij")
 
         angles = (
@@ -224,6 +266,7 @@ def sample_bsd500_clips(
         c_dxx = c * dxx[None, None, :, :]
         s_dyy = s * dyy[None, None, :, :]
 
+        eff = effective_patch_size
         clips = torch.empty(
             (n_clips, clip_length, patch_size, patch_size),
             dtype=torch.float32,
@@ -238,14 +281,20 @@ def sample_bsd500_clips(
             off_x = c_dxx[i] - d * s_dyy[i]
             src_y = oy + half + off_y
             src_x = ox + half + off_x
-            clips[i] = _bilinear_sample_torch(img, src_y, src_x)
+            rotated = _bilinear_sample_torch(img, src_y, src_x)
+            if eff > patch_size:
+                start = (eff - patch_size) // 2
+                rotated = rotated[
+                    :, start : start + patch_size, start : start + patch_size
+                ]
+            clips[i] = rotated
         return clips
 
     # Patch-local destination coords relative to the patch centre.
-    half = (patch_size - 1) / 2.0
-    dy = np.arange(patch_size, dtype=np.float64) - half   # (P,)
-    dx = np.arange(patch_size, dtype=np.float64) - half   # (P,)
-    dyy, dxx = np.meshgrid(dy, dx, indexing="ij")         # (P, P)
+    half = (effective_patch_size - 1) / 2.0
+    dy = np.arange(effective_patch_size, dtype=np.float64) - half   # (E,)
+    dx = np.arange(effective_patch_size, dtype=np.float64) - half   # (E,)
+    dyy, dxx = np.meshgrid(dy, dx, indexing="ij")                   # (E, E)
 
     # Per-frame source-coordinate offset (relative to patch centre).
     # Because rotation is about the patch centre, these offsets depend only
@@ -256,13 +305,14 @@ def sample_bsd500_clips(
     angle_rad = np.deg2rad(angles)                                                     # (n_clips, T)
     c = np.cos(angle_rad)[:, :, None, None]                                            # (n_clips, T, 1, 1)
     s = np.sin(angle_rad)[:, :, None, None]                                            # (n_clips, T, 1, 1)
-    # Direction-independent component tables (n_clips, T, P, P). Combining with
+    # Direction-independent component tables (n_clips, T, E, E). Combining with
     # the per-clip sign d yields R(d * theta): d=+1 clockwise, d=-1 anti-clockwise.
     c_dyy = c * dyy[None, None, :, :]
     s_dxx = s * dxx[None, None, :, :]
     c_dxx = c * dxx[None, None, :, :]
     s_dyy = s * dyy[None, None, :, :]
 
+    eff = effective_patch_size
     clips = np.empty((n_clips, clip_length, patch_size, patch_size), dtype=np.float32)
     for i in range(n_clips):
         img = images[int(img_idx[i])]
@@ -272,10 +322,25 @@ def sample_bsd500_clips(
         # Per-clip rotation offsets: R(d * theta_i) applied to (dy, dx).
         off_y = c_dyy[i] + d * s_dxx[i]
         off_x = c_dxx[i] - d * s_dyy[i]
-        # src_y/src_x: (T, P, P) source coords for every patch pixel, every frame.
+        # src_y/src_x: (T, E, E) source coords for every patch pixel, every frame.
         src_y = oy + half + off_y
         src_x = ox + half + off_x
-        clips[i] = _bilinear_sample(img, src_y, src_x)
+        rotated = _bilinear_sample(img, src_y, src_x)
+        if eff > patch_size:
+            start = (eff - patch_size) // 2
+            rotated = rotated[
+                :, start : start + patch_size, start : start + patch_size
+            ]
+        clips[i] = rotated
+
+    if mask is not None:
+        mask = np.asarray(mask, dtype=np.float32)
+        if mask.shape != (patch_size, patch_size):
+            raise ValueError(
+                f"mask must have shape ({patch_size}, {patch_size}), "
+                f"got {mask.shape}."
+            )
+        clips *= mask[None, None, :, :]
     return clips
 
 
@@ -305,6 +370,8 @@ class BSD500ClipStream:
         seed: int = config.SEED,
         image_size: int = config.BSD500_IMAGE_SIZE,
         rotation_range_deg: tuple[float, float] = (50.0, 360.0),
+        enlarged_patch_size: int | None = None,
+        mask: np.ndarray | None = None,
     ) -> None:
         if isinstance(images, (str, Path)):
             images = images_to_array(images, size=image_size)
@@ -336,6 +403,10 @@ class BSD500ClipStream:
         )
         self.rng = np.random.default_rng(seed)
         self.rotation_range_deg = (float(rotation_range_deg[0]), float(rotation_range_deg[1]))
+        self.enlarged_patch_size = (
+            int(enlarged_patch_size) if enlarged_patch_size is not None else None
+        )
+        self.mask = mask
 
     def sample_raw_batch(self, n_clips: int | None = None) -> np.ndarray | Tensor:
         """Return ``(B, T, patch, patch)`` raw clips (CPU or CUDA tensor)."""
@@ -350,6 +421,8 @@ class BSD500ClipStream:
             self.rng,
             margins=self.margins,
             rotation_range_deg=self.rotation_range_deg,
+            enlarged_patch_size=self.enlarged_patch_size,
+            mask=self.mask,
         )
 
     def sample_batch(self, n_clips: int | None = None) -> Tensor:

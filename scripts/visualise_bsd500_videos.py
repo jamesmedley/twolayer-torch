@@ -33,6 +33,7 @@ import config
 from data import (
     BSD500CropMargins,
     load_bsd500_npy_dir,
+    make_circular_mask,
     sample_bsd500_clips,
 )
 
@@ -210,6 +211,18 @@ def _parse_args() -> argparse.Namespace:
         default=10,
         help="Frames per second for the animated GIF.",
     )
+    parser.add_argument(
+        "--mask",
+        action="store_true",
+        help="Apply a circular spatial mask to the visualised videos.",
+    )
+    parser.add_argument(
+        "--mask-radius",
+        type=float,
+        default=config.LAYER1_MASK_RADIUS,
+        help="Radius of the circular mask in pixels (default 15 for a "
+        "32x32 patch). Only applies with --mask.",
+    )
     return parser.parse_args()
 
 
@@ -235,6 +248,9 @@ def main() -> None:
         margins,
         rng,
     )
+    if args.mask:
+        mask = make_circular_mask(args.patch_size, args.mask_radius)
+        videos = videos * mask[None, None, :, :]
     title = (
         f"BSD500 rotation videos ({videos.shape[0]} videos x "
         f"{videos.shape[1]} frames)"

@@ -48,6 +48,7 @@ def sample_patches_from_chunk(
     patch_size: int,
     rng: np.random.Generator,
     margins: CropMargins | None = None,
+    mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Sample ``n_patches`` flattened patches from one ``(T, H, W)`` chunk."""
     if margins is None:
@@ -76,10 +77,21 @@ def sample_patches_from_chunk(
         size=n_patches,
     )
 
-    return np.asarray(
+    patches = np.asarray(
         windows[frame_idx, y0, x0],
         dtype=chunk.dtype,
     ).reshape(n_patches, patch_size * patch_size)
+
+    if mask is not None:
+        mask = np.asarray(mask, dtype=np.float32)
+        if mask.shape != (patch_size, patch_size):
+            raise ValueError(
+                f"mask must have shape ({patch_size}, {patch_size}), "
+                f"got {mask.shape}."
+            )
+        patches *= mask[None, :, :].reshape(1, patch_size * patch_size)
+
+    return patches
 
 
 def sample_clips(
@@ -89,6 +101,7 @@ def sample_clips(
     patch_size: int,
     rng: np.random.Generator,
     margins: CropMargins | None = None,
+    mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Sample raw clips with shape ``(n_clips, clip_length, patch, patch)``."""
     if margins is None:
@@ -140,5 +153,14 @@ def sample_clips(
             top : top + patch_size,
             left : left + patch_size,
         ]
+
+    if mask is not None:
+        mask = np.asarray(mask, dtype=np.float32)
+        if mask.shape != (patch_size, patch_size):
+            raise ValueError(
+                f"mask must have shape ({patch_size}, {patch_size}), "
+                f"got {mask.shape}."
+            )
+        clips *= mask[None, None, :, :]
 
     return clips

@@ -174,6 +174,8 @@ class Layer1(nn.Module):
         noise_weights: Tensor | None = None,
         dtype: torch.dtype = torch.float32,
         generator: torch.Generator | None = None,
+        w_mask: Tensor | None = None,
+        mask_sum: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -213,6 +215,9 @@ class Layer1(nn.Module):
                     f"expected {self.n_input_dims}, got {weights.numel()}."
                 )
         self.register_buffer("noise_weights", weights)
+
+        self.w_mask: Tensor | None = w_mask
+        self.mask_sum: float = float(mask_sum)
 
     # ------------------------------------------------------------------
     # Basis access
@@ -331,7 +336,13 @@ class Layer1(nn.Module):
         correlations = self._correlate(weighted_residual)
         coefficients = torch.polar(a, phi)
 
-        e_recon = 0.5 * (weighted_residual * residual).sum()
+        if self.w_mask is not None:
+            # Reconstruction error restricted to the masked circular domain.
+            masked_residual = residual @ self.w_mask
+            weighted_residual = masked_residual * self.noise_weights
+            e_recon = 0.5 * (weighted_residual * masked_residual).sum()
+        else:
+            e_recon = 0.5 * (weighted_residual * residual).sum()
         e_sparse = (
             self.config.lambda_a
             * ops.cauchy_penalty(a, self.config.sigma_sp_a).sum()
@@ -688,6 +699,23 @@ class Layer1(nn.Module):
             self.A_imag.div_(im)
 
         return step_max
+
+    @torch.no_grad()
+    def constrain_basis_with_mask_(self, b_mask: Tensor) -> None:
+        """Apply the circular mask to the basis in whitened space, then renormalise.
+
+        ``b_mask`` has shape ``(M, M)`` and maps a whitened basis vector to its
+        masked version via ``A_masked = b_mask @ A``. After masking, each column's
+        real and imaginary parts are re-normalised to unit norm so the basis stays
+        on the constraint manifold.
+        """
+        A = self.A  # (M, N) complex
+        A_masked = b_mask.to(A.dtype) @ A
+        eps = self.config.eps
+        rn = torch.linalg.vector_norm(A_masked.real, dim=0).clamp(min=eps)
+        im = torch.linalg.vector_norm(A_masked.imag, dim=0).clamp(min=eps)
+        self.A_real.copy_(A_masked.real / rn)
+        self.A_imag.copy_(A_masked.imag / im)
 
     def extra_repr(self) -> str:
         return (

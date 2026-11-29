@@ -28,6 +28,7 @@ from data import (
     Layer1ClipStream,
     PrefetchStream,
     WhiteningParams,
+    make_circular_mask,
     bsd500_to_whitening_input,
     learn_whitening,
     load_bsd500_npy_dir,
@@ -148,6 +149,30 @@ def _parse_args() -> argparse.Namespace:
         help="Weight for the all-pairs amplitude consistency penalty. Only "
         "applies when --all-pairs-amplitude-consistency is set "
         f"(default {config.LAYER1_LAMBDA_INV}).",
+    )
+    parser.add_argument(
+        "--circular-mask",
+        action="store_true",
+        help="Apply a circular spatial mask to training data and basis "
+        "functions (BSD500 only). Restricts training to a rotation-symmetric "
+        "domain to remove boundary artefacts from rotated square patches.",
+    )
+    parser.add_argument(
+        "--mask-radius",
+        type=float,
+        default=config.LAYER1_MASK_RADIUS,
+        help="Radius of the circular mask in pixels (default 15 for a "
+        "32x32 patch). Only applies with --circular-mask.",
+    )
+    parser.add_argument(
+        "--enlarged-patch-size",
+        type=int,
+        default=None,
+        help="Size of the enlarged patch extracted before rotation. If set "
+        "and larger than --patch-size, an enlarged patch is rotated about its "
+        "centre and the central --patch-size region is cropped. Defaults to "
+        "patch_size + MASK_PADDING when --circular-mask is set; otherwise "
+        "disabled.",
     )
     parser.add_argument(
         "--num-patches",
@@ -289,6 +314,11 @@ def main() -> None:
         p.is_file() for p in chunk_dir.iterdir()
     )
 
+    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    w_mask = None
+    b_mask = None
+    mask_sum = 1.0
+
     if npy_files and not has_chunks:
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
         print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
@@ -300,6 +330,11 @@ def main() -> None:
             right=config.CROP_MARGIN_LR,
             bottom=config.CROP_MARGIN_BOTTOM,
         )
+
+        mask_np = None
+        if args.circular_mask:
+            mask_np = make_circular_mask(args.patch_size, args.mask_radius)
+
         whitening = learn_whitening(
             raw,
             args.patch_size,
@@ -307,11 +342,33 @@ def main() -> None:
             num_patches=args.num_patches,
             rng=data_rng,
             margins=margins,
+            mask=mask_np,
         )
         whitening.save_npz(
             args.output_dir / f"whitening_patch{args.patch_size}.npz"
         )
         whitening.to(device)
+
+        # Build whitening-space mask operators for the circular mask.
+        w_mask = None
+        b_mask = None
+        enlarged_patch_size = args.enlarged_patch_size
+        if args.circular_mask:
+            m_flat = mask_np.reshape(-1).astype(np.float64)
+            if enlarged_patch_size is None:
+                enlarged_patch_size = (
+                    config.PATCH_SIZE + config.LAYER1_MASK_PADDING
+                )
+            m_t = torch.from_numpy(m_flat).to(
+                device=whitening.image_mean.device,
+                dtype=whitening.image_mean.dtype,
+            )
+            D = whitening.dewhiten_matrix  # (P^2, M)
+            W = whitening.whiten_matrix    # (M, P^2)
+            # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
+            w_mask = (D.T * m_t[None, :]) @ W.T
+            # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
+            b_mask = (W * m_t[None, :]) @ D
 
         stream = BSD500ClipStream(
             images,
@@ -323,6 +380,8 @@ def main() -> None:
             seed=args.seed,
             image_size=config.BSD500_IMAGE_SIZE,
             rotation_range_deg=args.bsd500_rotation_range,
+            enlarged_patch_size=enlarged_patch_size,
+            mask=mask_np,
         )
     elif has_chunks:
         # Natural-movies chunks: pre-baked video, rotation already baked in.
@@ -372,6 +431,8 @@ def main() -> None:
         noise_weights=whitening.I_noise_factors,
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
+        w_mask=w_mask,
+        mask_sum=mask_sum,
     ).to(device)
 
     eta = float(args.eta)
@@ -448,6 +509,12 @@ def main() -> None:
     else:
         print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
 
+    if args.circular_mask:
+        print(
+            f"Circular mask: radius={args.mask_radius}px, "
+            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+        )
+
     start_time = time.perf_counter()
 
     for epoch_index, (phase_index, target) in enumerate(epoch_schedule):
@@ -494,6 +561,8 @@ def main() -> None:
             with torch.no_grad():
                 grad_A = model.basis_gradient(x, a, phi)
             step_max = model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
+            if args.circular_mask:
+                model.constrain_basis_with_mask_(b_mask)
             step_max_value = float(step_max)
 
             if step_max_value > target:
