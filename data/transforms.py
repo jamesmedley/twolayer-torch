@@ -156,12 +156,16 @@ def learn_whitening(
     margins: CropMargins | None = None,
     crops_per_chunk: int | None = None,
     patches_per_crop: int | None = None,
+    mask: np.ndarray | None = None,
     verbose: bool = True,
 ) -> Whitening:
     """Learn a whitening transform from randomly sampled raw patches.
 
     The covariance is accumulated in float64 in chunks so the full patch
     matrix is never held in memory.
+
+    If ``mask`` is provided, it is applied to each patch before accumulating
+    statistics, so the learned whitening reflects the masked data distribution.
     """
     if params is None:
         params = WhiteningParams()
@@ -204,7 +208,7 @@ def learn_whitening(
         chunk = raw[int(rng.integers(0, n_chunks))]
         patches = torch.from_numpy(
             sample_patches_from_chunk(
-                chunk, k, patch_size, rng, margins=margins
+                chunk, k, patch_size, rng, margins=margins, mask=mask
             )
         ).to(torch.float64)
         patch_sum += patches.sum(dim=0)

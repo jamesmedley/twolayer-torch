@@ -8,10 +8,6 @@ learns a real form (amplitude) basis ``B`` and a real motion (phase-transition)
 basis ``D`` from the layer-1 MAP estimates. Training scripts are provided for
 each layer, plus analysis utilities.
 
-![Learned layer-1 basis functions (dewhitened)](basis_grid_full_dewhitened.png)
-![Learned layer-1 basis functions (zero-phase)](basis_grid_zerophase_paper.png)
-
-
 ## Paper
 
 Learning Intermediate-Level Representations of Form and Motion from Natural Movies
@@ -25,7 +21,10 @@ https://github.com/cadieu/twolayer
 
 The code trains on two datasets:
 
-* **BSD500** — the Berkeley Segmentation Dataset (500 natural still images).
+* **BSD500** — the Berkeley Segmentation Dataset (500 natural still images). Video is constructed by sampling a patch and rotating the wider image clockwise about the patch centre by 360/n_frames deg each frame.
+
+![Generated rotating videos from BSD500](imgs/out.gif)
+
 * **Natural Movies** by Hans van Hateren — raw movie chunks:
   http://redwood.berkeley.edu/cadieu/data/vid075-chunks.tar.gz
 
@@ -43,3 +42,13 @@ python train_layer2_motion.py   # layer-2 motion (phase-transition) basis D
 ```
 
 See ``python train_layer*.py --help`` for options.
+
+## Analysis
+An analysis script is provided to illustrate learned basis functions, coefficients, and training history.
+
+Layer 1 basis functions trained on the Natural Movies dataset:
+![Learned layer-1 basis functions (dewhitened, natural movies)](imgs/basis_grid_full_dewhitened_nm.png)
+
+Layer 1 basis functions trained on the rotating BSD500 video dataset:
+![Learned layer-1 basis functions (dewhitened, rotating BSD500)](imgs/basis_grid_full_dewhitened_bsd.png)
+

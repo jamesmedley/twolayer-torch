@@ -16,6 +16,7 @@ from .bsd500_io import (
 from .bsd500_video import (
     BSD500ClipStream,
     BSD500CropMargins,
+    make_circular_mask,
     sample_bsd500_clips,
 )
 
@@ -39,5 +40,6 @@ __all__ = [
     "bsd500_to_whitening_input",
     "BSD500ClipStream",
     "BSD500CropMargins",
+    "make_circular_mask",
     "sample_bsd500_clips",
 ]
