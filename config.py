@@ -21,8 +21,8 @@ OUTPUT_DIR = _PROJECT_ROOT / "output"
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-PATCH_SIZE = 32
-CLIP_LENGTH = 64
+PATCH_SIZE = 64
+CLIP_LENGTH = 64 # if patch size=64 then set to 32 due to memory on GPU
 CROP_MARGIN_TOP = 15
 CROP_MARGIN_LR = 4
 CROP_MARGIN_BOTTOM = 4
@@ -40,13 +40,16 @@ WHITENING_PATCHES_PER_CROP = 20
 # ---------------------------------------------------------------------------
 # Layer 1: complex basis A
 # ---------------------------------------------------------------------------
-LAYER1_N_FEATURES = 1024
-LAYER1_LAMBDA_A = 10.0          # Cauchy sparsity weight
-LAYER1_BETA_A = 0.5             # adjacent-frame slowness weight (energy uses an extra 0.5)
-LAYER1_LAMBDA_INV = 10000.0     # all-pairs amplitude consistency weight
-LAYER1_SIGMA_SP_A = 0.4         # Cauchy sparsity scale
-LAYER1_A_THRESH = math.exp(-4)  # amplitude threshold for log-amplitude
-LAYER1_SWAP_REAL_IMAG = True  # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
+LAYER1_N_FEATURES = PATCH_SIZE**2    # overcomplete basis = patch size squared
+LAYER1_LAMBDA_A = 10.0               # Cauchy sparsity weight
+LAYER1_BETA_A = 0.5                  # adjacent-frame slowness weight (energy uses an extra 0.5)
+
+LAYER1_LAMBDA_INV = 50000.0          # all-pairs amplitude consistency weight
+# the bigger this is the more consistent amplitudes become ... if we know form should be constant we can set this to a large value, sparsity is unaffected. 
+
+LAYER1_SIGMA_SP_A = 0.4              # Cauchy sparsity scale
+LAYER1_A_THRESH = math.exp(-4)       # amplitude threshold for log-amplitude
+LAYER1_SWAP_REAL_IMAG = True         # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
 LAYER1_EPS = 1e-12
 
 # ---------------------------------------------------------------------------
@@ -67,8 +70,8 @@ LAYER1_INFER_CONV_TOL = 1e-4
 # ---------------------------------------------------------------------------
 # Layer 1 training
 # ---------------------------------------------------------------------------
-LAYER1_EPOCHS = 200
-LAYER1_ANNEAL_EPOCHS = 40
+LAYER1_EPOCHS = 400
+LAYER1_ANNEAL_EPOCHS = 80
 LAYER1_TRIALS_PER_EPOCH = 1000  # clips sampled and basis updates per epoch
 LAYER1_BATCH_SIZE = 64          # clips per batched inference call; one basis update per batch
 LAYER1_ETA = 1e-4
@@ -134,4 +137,4 @@ LAYER2_SAVE_EVERY = 1
 BSD500_DATA_ROOT = Path(os.environ.get("BSD500_DATA_ROOT", str(_PROJECT_ROOT / "bsd500")))
 BSD500_NPY_DIR = _PROJECT_ROOT / "bsd500-npy"
 BSD500_IMAGE_SIZE = 128          # canonical grayscale square size (matches natural movies)
-BSD500_SUPER_SAMPLE_FACTOR = 8   # subpixel supersampling factor for rotation sampler
+BSD500_SUPER_SAMPLE_FACTOR = 4   # subpixel supersampling factor for rotation sampler

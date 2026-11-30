@@ -348,7 +348,7 @@ def main() -> None:
             m_flat = mask_np.reshape(-1).astype(np.float64)
             if enlarged_patch_size is None:
                 enlarged_patch_size = (
-                    config.PATCH_SIZE + config.LAYER1_MASK_PADDING
+                    args.patch_size + config.LAYER1_MASK_PADDING
                 )
             m_t = torch.from_numpy(m_flat).to(
                 device=whitening.image_mean.device,

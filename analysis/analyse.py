@@ -6,8 +6,8 @@ Run from the ``twolayer-torch`` directory:
 
 The script reads ``analysis/checkpoints/A.npy`` and a saved whitening
 ``.npz`` file, then writes stable-named figures to ``analysis/output``.
-Basis functions are shown both dewhitened and zero-phase, including the
-full-basis mosaic of the learned basis functions.
+Basis functions are shown dewhitened, including the full-basis mosaic of
+the learned basis functions.
 Raw-data sections are skipped automatically when no chunks can be found.
 """
 
@@ -167,6 +167,19 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Index of the video/chunk to analyse (random via --seed if unset).",
+    )
+    parser.add_argument(
+        "--amplitude-distribution",
+        action="store_true",
+        help="Plot the average layer-1 amplitude distribution over a batch of "
+        "randomly sampled videos and compare it to a Laplacian.",
+    )
+    parser.add_argument(
+        "--n-batch-videos",
+        type=int,
+        default=16,
+        help="Number of randomly sampled videos in the amplitude-distribution "
+        "batch (used with --amplitude-distribution).",
     )
     parser.add_argument(
         "--phase-shift-max",
@@ -1243,6 +1256,68 @@ def save_reconstruction_gif(
     print(f"Saved {output_path}")
 
 
+def save_reconstruction_quad_gif(
+    pairs: list[tuple[np.ndarray, np.ndarray]],
+    output_path: Path,
+    *,
+    left_title: str,
+    right_title: str,
+    duration_ms: int = 100,
+) -> None:
+    """Save four (original, reconstruction) video pairs as one quad GIF.
+
+    ``pairs`` must contain four entries, each ``(original, reconstruction)``
+    with shape ``(T, H, W)``. The figure is a 4x2 grid: rows are videos,
+    columns are original vs reconstruction. One GIF frame per time step.
+    """
+    if len(pairs) != 4:
+        raise ValueError(
+            f"Expected 4 (original, reconstruction) pairs, got {len(pairs)}."
+        )
+    n_frames = pairs[0][0].shape[0]
+    all_originals = np.stack([p[0] for p in pairs])
+    all_reconstructions = np.stack([p[1] for p in pairs])
+    vmin = float(min(all_originals.min(), all_reconstructions.min()))
+    vmax = float(max(all_originals.max(), all_reconstructions.max()))
+
+    frames: list[Image.Image] = []
+    for frame in range(n_frames):
+        fig, axes = plt.subplots(4, 2, figsize=(8, 8))
+        axes = np.atleast_2d(axes)
+        for j, (orig, recon) in enumerate(pairs):
+            axes[j, 0].imshow(
+                orig[frame], cmap="gray", vmin=vmin, vmax=vmax
+            )
+            axes[j, 0].axis("off")
+            axes[j, 1].imshow(
+                recon[frame], cmap="gray", vmin=vmin, vmax=vmax
+            )
+            axes[j, 1].axis("off")
+        axes[0, 0].set_title(left_title, fontsize=9)
+        axes[0, 1].set_title(right_title, fontsize=9)
+        for j in range(4):
+            axes[j, 0].set_ylabel(
+                f"Video {j + 1}", rotation=0, labelpad=45, fontsize=9
+            )
+        fig.tight_layout()
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format="png", dpi=100)
+        plt.close(fig)
+        buffer.seek(0)
+        with Image.open(buffer) as image:
+            frames.append(image.convert("RGB"))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(
+        output_path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration_ms,
+        loop=0,
+    )
+    print(f"Saved {output_path}")
+
+
 # ============================================================================
 # New analyses: Figure 7-style phase-shift components, motion vector fields,
 # video trajectories, motion activations, BSD500 support.
@@ -1744,6 +1819,174 @@ def infer_video(
     return a[0].detach().cpu().numpy(), phi[0].detach().cpu().numpy()
 
 
+def sample_batch_clips(
+    raw: np.ndarray,
+    args: argparse.Namespace,
+    rng: np.random.Generator,
+    margins: CropMargins,
+    patch_size: int,
+) -> np.ndarray:
+    """Sample a batch of random video clips ``(n, T, P, P)`` from ``raw``.
+
+    For ``natural_movies``, clips are drawn from the 4D ``raw`` array via
+    :func:`data.sampling.sample_clips`. For ``bsd500``, ``raw`` is a single
+    rotating clip, so stills are re-loaded from ``--bsd500-root`` and clips are
+    generated at sampling time via :func:`data.bsd500_video.sample_bsd500_clips`.
+    """
+    n_videos = int(args.n_batch_videos)
+    clip_length = int(args.clip_length)
+
+    if args.dataset == "bsd500":
+        stills = load_bsd500_npy_dir(args.bsd500_root)
+        bsd500_margins = BSD500CropMargins(
+            top=config.CROP_MARGIN_TOP,
+            left=config.CROP_MARGIN_LR,
+            right=config.CROP_MARGIN_LR,
+            bottom=config.CROP_MARGIN_BOTTOM,
+        )
+        return sample_bsd500_clips(
+            stills,
+            n_videos,
+            clip_length,
+            patch_size,
+            rng,
+            margins=bsd500_margins,
+        )[0]
+
+    # natural_movies: raw has shape (n_chunks, T, H, W).
+    return sample_clips(
+        raw,
+        n_videos,
+        clip_length,
+        patch_size,
+        rng,
+        margins=margins,
+    )[0]
+
+
+def _laplacian_pdf(a: np.ndarray, b: float) -> np.ndarray:
+    """Half-Laplacian PDF for non-negative amplitudes ``exp(-a/b) / b``."""
+    return np.exp(-np.maximum(a, 0.0) / b) / max(b, 1e-12)
+
+
+def _gaussian_pdf(a: np.ndarray, mu: float, sigma: float) -> np.ndarray:
+    """Zero-centered Gaussian PDF evaluated at non-negative ``a``."""
+    sigma = max(sigma, 1e-12)
+    return np.exp(-0.5 * ((a - mu) / sigma) ** 2) / (sigma * np.sqrt(2.0 * np.pi))
+
+
+def plot_amplitude_distribution(
+    a: np.ndarray,
+    output_path: Path,
+    *,
+    n_videos: int,
+    title: str = "Average layer-1 amplitude distribution",
+) -> None:
+    """Histogram of flattened amplitudes vs. fitted Laplacian and Gaussian.
+
+    ``a`` is flattened over batch, time and features so the figure shows the
+    average amplitude distribution across the whole batch.
+    """
+    a = np.asarray(a, dtype=np.float64).ravel()
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        print("Skipping amplitude distribution plot: no finite amplitude samples.")
+        return
+
+    total = int(a.size)
+    mean = float(a.mean())
+    std = float(a.std())
+    frac_zero = float((a == 0.0).mean())
+    frac_active = float((a > 0.2).mean())
+    positive = a[a > 0]
+    b_scale = float(positive.mean()) if positive.size else float("nan")
+
+    hist_bins = np.logspace(np.log10(max(a.min(), 1e-8)), np.log10(a.max() + 1e-12), 60)
+    hist, bin_edges = np.histogram(a, bins=hist_bins, density=True)
+    keep = hist > 0
+    hist = hist[keep]
+    bin_centers = np.sqrt(bin_edges[:-1][keep] * bin_edges[1:][keep])
+    widths = np.diff(bin_edges)[keep]
+
+    xs = np.linspace(0.0, a.max() + 1e-9, 400)
+
+    fig, axis = plt.subplots(figsize=(7, 4.5))
+    axis.bar(
+        bin_centers,
+        hist,
+        width=widths * 0.9,
+        align="center",
+        alpha=0.6,
+        color="tab:blue",
+        edgecolor="k",
+        linewidth=0.4,
+        label="empirical",
+    )
+
+    if np.isfinite(b_scale) and b_scale > 0:
+        axis.plot(
+            xs,
+            _laplacian_pdf(xs, b_scale),
+            color="tab:red",
+            linewidth=2,
+            label=f"half-Laplacian b={b_scale:.3f}",
+        )
+    axis.plot(
+        xs,
+        _gaussian_pdf(xs, mean, std),
+        color="tab:green",
+        ls="--",
+        linewidth=2,
+        label=f"Gaussian mu={mean:.3f} sigma={std:.3f}",
+    )
+
+    axis.set_xscale("log")
+    axis.set_yscale("log")
+    axis.set_xlabel("Amplitude a")
+    axis.set_ylabel("Density")
+    axis.set_title(title)
+    axis.grid(True, alpha=0.3, which="both")
+    axis.legend(fontsize=8, loc="best")
+
+    stats = (
+        f"videos={n_videos}\n"
+        f"samples={total:,}\n"
+        f"mean={mean:.4f}\n"
+        f"std={std:.4f}\n"
+        f"frac zero={frac_zero:.3f}\n"
+        f"frac active (>0.2)={frac_active:.3f}\n"
+        f"Laplacian b={b_scale:.4f}"
+    )
+    axis.text(
+        0.98,
+        0.02,
+        stats,
+        transform=axis.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=8,
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
+    )
+
+    fig.tight_layout()
+    save_figure(fig, output_path)
+
+
+def infer_batch_amplitudes(
+    model: Layer1,
+    whitening: Whitening,
+    clips: np.ndarray,
+    device: torch.device,
+    n_iters: int,
+) -> np.ndarray:
+    """Whiten ``clips`` and infer layer-1 amplitudes; return flattened ``a``."""
+    x = whitening.whiten(torch.from_numpy(clips.astype(np.float32)))  # (B, T, M)
+    x = x.to(device)
+    with torch.no_grad():
+        a, _ = model.infer_lbfgs(x, n_iters=n_iters)
+    return a.detach().cpu().numpy().ravel()
+
+
 def select_trajectory_coefficients(
     a: np.ndarray,
     phi: np.ndarray,
@@ -1811,40 +2054,16 @@ def unwrap_trajectories(
     return phi_masked, valid
 
 
-def phase_derivative(
-    phi_unwrapped: np.ndarray,
-    active: np.ndarray,
-) -> np.ndarray:
-    """Temporal phase derivative using wrapped differences, masked by activity.
-
-    First time step invalid; elsewhere ``wrap(phi[t] - phi[t-1])``.
-    Masked where either consecutive frame is inactive.
-    """
-    phi_unwrapped = np.asarray(phi_unwrapped)
-    active = np.asarray(active)
-    T, N = phi_unwrapped.shape
-    phi_dot = np.full((T, N), np.nan, dtype=np.float64)
-
-    diff = np.diff(phi_unwrapped, axis=0)
-    wrapped_diff = np.arctan2(np.sin(diff), np.cos(diff))
-
-    consecutive_active = active[1:, :] & active[:-1, :]
-    phi_dot[1:, :] = np.where(consecutive_active, wrapped_diff, np.nan)
-    return phi_dot
-
-
 def plot_trajectories(
     a: np.ndarray,
     phi: np.ndarray,
-    phi_dot: np.ndarray,
     indices: list[int],
     peaks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     output_path: Path,
 ) -> None:
-    """Figure: amplitude / unwrapped phase / phase derivative rows."""
+    """Figure: amplitude / unwrapped phase rows."""
     a = np.asarray(a)
     phi = np.asarray(phi)
-    phi_dot = np.asarray(phi_dot)
     T = a.shape[0]
     frames = np.arange(T)
     angles = None
@@ -1858,8 +2077,8 @@ def plot_trajectories(
 
     colors = plt.cm.tab10(np.linspace(0, 1, max(n, 1)))
 
-    fig, axes = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
-    ax_amp, ax_phase, ax_dot = axes
+    fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+    ax_amp, ax_phase = axes
 
     for idx, i in enumerate(indices):
         color = colors[idx % len(colors)]
@@ -1870,9 +2089,6 @@ def plot_trajectories(
         ax_amp.plot(frames, a[:, i], color=color, label=label, linewidth=1.5)
         ax_phase.plot(
             frames, phi[:, i], color=color, label=label, linewidth=1.5
-        )
-        ax_dot.plot(
-            frames, phi_dot[:, i], color=color, label=label, linewidth=1.5
         )
 
     ax_amp.set_ylabel("Amplitude")
@@ -1885,11 +2101,7 @@ def plot_trajectories(
     ax_phase.grid(True, alpha=0.3)
     ax_phase.legend(fontsize=8, ncol=2, loc="best")
 
-    ax_dot.set_ylabel("Phase derivative (rad/frame)")
-    ax_dot.set_xlabel("Frame index")
-    ax_dot.set_title("Phase derivative trajectories")
-    ax_dot.grid(True, alpha=0.3)
-    ax_dot.legend(fontsize=8, ncol=2, loc="best")
+    ax_phase.set_xlabel("Frame index")
 
     fig.tight_layout()
     save_figure(fig, output_path)
@@ -2005,6 +2217,8 @@ def main() -> None:
         raise SystemExit("--n-components must be non-negative.")
     if args.n_trajectories < 0:
         raise SystemExit("--n-trajectories must be non-negative.")
+    if args.n_batch_videos <= 0:
+        raise SystemExit("--n-batch-videos must be positive.")
     if args.quiver_spacing <= 0:
         raise SystemExit("--quiver-spacing must be positive.")
     if args.match_patch <= 0:
@@ -2051,16 +2265,13 @@ def main() -> None:
     )
 
     dewhiten = whitening.dewhiten_matrix.detach().cpu().numpy()
-    zerophase = whitening.zerophase_matrix.detach().cpu().numpy()
     dewhitened_flat = dewhiten @ basis.detach().cpu().numpy()
-    zerophase_flat = zerophase @ dewhitened_flat
     pixel_shape = (
         whitening.patch_size,
         whitening.patch_size,
         basis.shape[1],
     )
     dewhitened_pixels = dewhitened_flat.reshape(pixel_shape)
-    zerophase_pixels = zerophase_flat.reshape(pixel_shape)
 
     plot_basis_grid(
         dewhitened_pixels,
@@ -2077,47 +2288,12 @@ def main() -> None:
         phase_style="gray",
         title="First-layer complex basis functions (paper style)",
     )
-    plot_basis_grid(
-        zerophase_pixels,
-        args.output / "basis_grid_zerophase.png",
-        n_show=args.n_show,
-        n_cols=args.n_cols,
-        phase_style="alpha",
-        title="First-layer complex basis functions (zero-phase)",
-    )
-    plot_basis_grid(
-        zerophase_pixels,
-        args.output / "basis_grid_zerophase_paper.png",
-        n_show=args.n_show,
-        n_cols=args.n_cols,
-        phase_style="gray",
-        title="First-layer complex basis functions (zero-phase, paper style)",
-    )
-    plot_basis_mosaic(
-        dewhitened_pixels,
-        args.output / "basis_mosaic_dewhitened.png",
-        n_cols=args.mosaic_cols,
-        title="Dewhitened first-layer complex basis functions",
-    )
-    plot_basis_mosaic(
-        zerophase_pixels,
-        args.output / "basis_mosaic_zerophase.png",
-        n_cols=args.mosaic_cols,
-        title="Zero-phase first-layer complex basis functions",
-    )
     plot_basis_mosaic(
         dewhitened_pixels,
         args.output / "basis_grid_full_dewhitened.png",
         n_cols=args.mosaic_cols,
         components=("real",),
         title="Dewhitened first-layer basis functions (real part)",
-    )
-    plot_basis_mosaic(
-        zerophase_pixels,
-        args.output / "basis_grid_full_zerophase.png",
-        n_cols=args.mosaic_cols,
-        components=("real",),
-        title="Zero-phase first-layer basis functions (real part)",
     )
 
     # ---- Fourier power-spectrum analysis of layer-1 basis functions -------
@@ -2373,6 +2549,43 @@ def main() -> None:
         bottom=config.CROP_MARGIN_BOTTOM,
     )
 
+    # ---- Amplitude distribution over a batch of random videos --------------
+    if args.amplitude_distribution:
+        patch_size = int(whitening.patch_size)
+        try:
+            batch_clips = sample_batch_clips(
+                raw,
+                args,
+                rng,
+                margins,
+                patch_size,
+            )
+        except FileNotFoundError as exc:
+            print(f"Skipping amplitude distribution: {exc}")
+            batch_clips = None
+        if batch_clips is not None:
+            print(
+                f"Amplitude distribution: inferring {args.n_batch_videos} random "
+                f"videos (clip_length={args.clip_length}, patch={patch_size})..."
+            )
+            a_batch = infer_batch_amplitudes(
+                model,
+                whitening,
+                batch_clips,
+                device,
+                args.infer_iters,
+            )
+            plot_amplitude_distribution(
+                a_batch,
+                args.output / "amplitude_distribution.png",
+                n_videos=args.n_batch_videos,
+                title="Average layer-1 amplitude distribution",
+            )
+            print(
+                f"Saved {args.output / 'amplitude_distribution.png'} "
+                f"({a_batch.size:,} amplitude samples)."
+            )
+
     is_natural_movies = args.dataset == "natural_movies"
 
     if raw is not None:
@@ -2449,7 +2662,6 @@ def main() -> None:
                 model, video_clip, whitening, args.infer_iters
             )
             phi_unwrapped, active_mask = unwrap_trajectories(phi_vid, a_vid)
-            phi_dot = phase_derivative(phi_unwrapped, active_mask)
             indices = select_trajectory_coefficients(
                 a_vid, phi_vid, peaks, args.n_trajectories
             )
@@ -2459,7 +2671,6 @@ def main() -> None:
             plot_trajectories(
                 a_vid,
                 phi_vid,
-                phi_dot,
                 indices,
                 peaks,
                 traj_dir / f"video_{video_index_display}.png",
