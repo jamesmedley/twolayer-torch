@@ -5,6 +5,7 @@
 # General 
 __pycache__/
 /output
+.kilo
 
 # Analysis output
 /analysis/*/

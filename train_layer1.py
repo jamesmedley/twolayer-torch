@@ -48,6 +48,22 @@ def _parse_args() -> argparse.Namespace:
         help="Directory containing vid075-chunks/chunkN or chunkN files.",
     )
     parser.add_argument(
+        "--gaussian-noise",
+        action="store_true",
+        default=False,
+        help="Sample pure iid Gaussian noise images instead of BSD500 stills "
+        "for layer-1 training. The same rotation+mask pipeline is applied to "
+        "the noise images. Default off.",
+    )
+    parser.add_argument(
+        "--gaussian-noise-pool-size",
+        type=int,
+        default=config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE,
+        help="Number of noise images pre-generated for the noise pool "
+        "(BSD500 stills are not loaded when --gaussian-noise is set). "
+        f"Default {config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE}.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=config.OUTPUT_DIR,
@@ -284,6 +300,8 @@ def main() -> None:
         raise SystemExit("--trials-per-epoch must be positive.")
     if args.batch_size <= 0:
         raise SystemExit("--batch-size must be positive.")
+    if args.gaussian_noise_pool_size <= 0:
+        raise SystemExit("--gaussian-noise-pool-size must be positive.")
     if args.init_a is not None and args.resume is not None:
         raise SystemExit("Use only one of --init-a and --resume.")
 
@@ -310,10 +328,23 @@ def main() -> None:
     b_mask = None
     mask_sum = 1.0
 
-    if npy_files and not has_chunks:
+    if args.gaussian_noise or (npy_files and not has_chunks):
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
-        print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
-        images = load_bsd500_npy_dir(data_root)
+        if args.gaussian_noise:
+            print(
+                f"Gaussian-noise mode: generating pool of {args.gaussian_noise_pool_size} "
+                f"noise images ({config.BSD500_IMAGE_SIZE}x{config.BSD500_IMAGE_SIZE})."
+            )
+            images = data_rng.standard_normal(
+                (
+                    args.gaussian_noise_pool_size,
+                    config.BSD500_IMAGE_SIZE,
+                    config.BSD500_IMAGE_SIZE,
+                )
+            ).astype(np.float32)
+        else:
+            print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
+            images = load_bsd500_npy_dir(data_root)
         raw = bsd500_to_whitening_input(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
