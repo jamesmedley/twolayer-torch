@@ -28,6 +28,7 @@ from data import (
     Layer1ClipStream,
     PrefetchStream,
     WhiteningParams,
+    make_circular_mask,
     bsd500_to_whitening_input,
     learn_whitening,
     load_bsd500_npy_dir,
@@ -45,6 +46,22 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         default=config.DATA_ROOT,
         help="Directory containing vid075-chunks/chunkN or chunkN files.",
+    )
+    parser.add_argument(
+        "--gaussian-noise",
+        action="store_true",
+        default=False,
+        help="Sample pure iid Gaussian noise images instead of BSD500 stills "
+        "for layer-1 training. The same rotation+mask pipeline is applied to "
+        "the noise images. Default off.",
+    )
+    parser.add_argument(
+        "--gaussian-noise-pool-size",
+        type=int,
+        default=config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE,
+        help="Number of noise images pre-generated for the noise pool "
+        "(BSD500 stills are not loaded when --gaussian-noise is set). "
+        f"Default {config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE}.",
     )
     parser.add_argument(
         "--output-dir",
@@ -125,13 +142,44 @@ def _parse_args() -> argparse.Namespace:
         help="Random seed for data sampling and basis initialisation.",
     )
     parser.add_argument(
-        "--bsd500-rotation-range",
+        "--all-pairs-amplitude-consistency",
+        action="store_true",
+        help="Replace the adjacent-frame amplitude slowness penalty with the "
+        "all-pairs amplitude consistency (within-video amplitude variance) "
+        "penalty, weighted by --lambda-inv (Experiment 1). Default off: "
+        "existing slowness behaviour is unchanged.",
+    )
+    parser.add_argument(
+        "--lambda-inv",
         type=float,
-        nargs=2,
-        default=(50.0, 360.0),
-        metavar=("MIN", "MAX"),
-        help="BSD500 total rotation angle range in degrees, sampled uniformly per clip "
-        "(default 50 360). Pass 360 360 for the previous fixed full-360 behaviour.",
+        default=config.LAYER1_LAMBDA_INV,
+        help="Weight for the all-pairs amplitude consistency penalty. Only "
+        "applies when --all-pairs-amplitude-consistency is set "
+        f"(default {config.LAYER1_LAMBDA_INV}).",
+    )
+    parser.add_argument(
+        "--circular-mask",
+        action="store_true",
+        help="Apply a circular spatial mask to training data and basis "
+        "functions (BSD500 only). Restricts training to a rotation-symmetric "
+        "domain to remove boundary artefacts from rotated square patches.",
+    )
+    parser.add_argument(
+        "--mask-radius",
+        type=float,
+        default=config.LAYER1_MASK_RADIUS,
+        help="Radius of the circular mask in pixels (default 15 for a "
+        "32x32 patch). Only applies with --circular-mask.",
+    )
+    parser.add_argument(
+        "--enlarged-patch-size",
+        type=int,
+        default=None,
+        help="Size of the enlarged patch extracted before rotation. If set "
+        "and larger than --patch-size, an enlarged patch is rotated about its "
+        "centre and the central --patch-size region is cropped. Defaults to "
+        "patch_size + MASK_PADDING when --circular-mask is set; otherwise "
+        "disabled.",
     )
     parser.add_argument(
         "--num-patches",
@@ -209,7 +257,7 @@ def _save_checkpoint(
     model: Layer1,
     eta: float,
     next_epoch_index: int,
-    energy_history: list[float],
+    energy_history: list[tuple[float, float, float, float]],
     data_rng: np.random.Generator,
     layer_config: Layer1Config,
     whitening,
@@ -252,6 +300,8 @@ def main() -> None:
         raise SystemExit("--trials-per-epoch must be positive.")
     if args.batch_size <= 0:
         raise SystemExit("--batch-size must be positive.")
+    if args.gaussian_noise_pool_size <= 0:
+        raise SystemExit("--gaussian-noise-pool-size must be positive.")
     if args.init_a is not None and args.resume is not None:
         raise SystemExit("Use only one of --init-a and --resume.")
 
@@ -273,10 +323,28 @@ def main() -> None:
         p.is_file() for p in chunk_dir.iterdir()
     )
 
-    if npy_files and not has_chunks:
+    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    w_mask = None
+    b_mask = None
+    mask_sum = 1.0
+
+    if args.gaussian_noise or (npy_files and not has_chunks):
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
-        print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
-        images = load_bsd500_npy_dir(data_root)
+        if args.gaussian_noise:
+            print(
+                f"Gaussian-noise mode: generating pool of {args.gaussian_noise_pool_size} "
+                f"noise images ({config.BSD500_IMAGE_SIZE}x{config.BSD500_IMAGE_SIZE})."
+            )
+            images = data_rng.standard_normal(
+                (
+                    args.gaussian_noise_pool_size,
+                    config.BSD500_IMAGE_SIZE,
+                    config.BSD500_IMAGE_SIZE,
+                )
+            ).astype(np.float32)
+        else:
+            print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
+            images = load_bsd500_npy_dir(data_root)
         raw = bsd500_to_whitening_input(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
@@ -284,6 +352,11 @@ def main() -> None:
             right=config.CROP_MARGIN_LR,
             bottom=config.CROP_MARGIN_BOTTOM,
         )
+
+        mask_np = None
+        if args.circular_mask:
+            mask_np = make_circular_mask(args.patch_size, args.mask_radius)
+
         whitening = learn_whitening(
             raw,
             args.patch_size,
@@ -291,11 +364,33 @@ def main() -> None:
             num_patches=args.num_patches,
             rng=data_rng,
             margins=margins,
+            mask=mask_np,
         )
         whitening.save_npz(
             args.output_dir / f"whitening_patch{args.patch_size}.npz"
         )
         whitening.to(device)
+
+        # Build whitening-space mask operators for the circular mask.
+        w_mask = None
+        b_mask = None
+        enlarged_patch_size = args.enlarged_patch_size
+        if args.circular_mask:
+            m_flat = mask_np.reshape(-1).astype(np.float64)
+            if enlarged_patch_size is None:
+                enlarged_patch_size = (
+                    args.patch_size + config.LAYER1_MASK_PADDING
+                )
+            m_t = torch.from_numpy(m_flat).to(
+                device=whitening.image_mean.device,
+                dtype=whitening.image_mean.dtype,
+            )
+            D = whitening.dewhiten_matrix  # (P^2, M)
+            W = whitening.whiten_matrix    # (M, P^2)
+            # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
+            w_mask = (D.T * m_t[None, :]) @ W.T
+            # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
+            b_mask = (W * m_t[None, :]) @ D
 
         stream = BSD500ClipStream(
             images,
@@ -306,7 +401,8 @@ def main() -> None:
             margins=margins,
             seed=args.seed,
             image_size=config.BSD500_IMAGE_SIZE,
-            rotation_range_deg=args.bsd500_rotation_range,
+            enlarged_patch_size=enlarged_patch_size,
+            mask=mask_np,
         )
     elif has_chunks:
         # Natural-movies chunks: pre-baked video, rotation already baked in.
@@ -346,18 +442,23 @@ def main() -> None:
             "Expected either .npy stills (BSD500) or vid075-chunks/ (natural movies)."
         )
 
-    layer_config = Layer1Config()
+    layer_config = Layer1Config(
+        all_pairs_amplitude_consistency=args.all_pairs_amplitude_consistency,
+        lambda_inv=args.lambda_inv,
+    )
     model = Layer1(
         n_input_dims=whitening.M,
         config=layer_config,
         noise_weights=whitening.I_noise_factors,
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
+        w_mask=w_mask,
+        mask_sum=mask_sum,
     ).to(device)
 
     eta = float(args.eta)
     start_epoch = 0
-    energy_history: list[float] = []
+    energy_history: list[tuple[float, float, float, float]] = []
 
     if args.init_a is not None:
         _load_basis(model, args.init_a)
@@ -421,6 +522,19 @@ def main() -> None:
         f"functions: {n_updates} updates/epoch in {n_batches} inference "
         f"batches, {len(epoch_schedule)} epochs."
     )
+    if args.all_pairs_amplitude_consistency:
+        print(
+            f"Amplitude consistency mode: all-pairs variance penalty, "
+            f"lambda_inv={args.lambda_inv}."
+        )
+    else:
+        print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
+
+    if args.circular_mask:
+        print(
+            f"Circular mask: radius={args.mask_radius}px, "
+            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+        )
 
     start_time = time.perf_counter()
 
@@ -445,17 +559,22 @@ def main() -> None:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
 
             # Per-clip energies at the batch-start basis (before any update),
-            # for logging only.
+            # for logging only. Each entry is (total, recon, sparse, slow)
+            # per clip-frame.
             with torch.no_grad():
-                batch_energies = [
-                    float(
-                        model.energy(
-                            x[i : i + 1], a[i : i + 1], phi[i : i + 1]
-                        ).item()
+                batch_energies = []
+                for i in range(n_in_batch):
+                    terms = model.terms(
+                        x[i : i + 1], a[i : i + 1], phi[i : i + 1]
                     )
-                    / T
-                    for i in range(n_in_batch)
-                ]
+                    batch_energies.append(
+                        (
+                            float(terms.energy.item()) / T,
+                            float(terms.e_recon.item()) / T,
+                            float(terms.e_sparse.item()) / T,
+                            float(terms.e_slow.item()) / T,
+                        )
+                    )
 
             # Fully batched update: one gradient summed over B*T and one basis
             # step per batch, with a single swap per batch after the gradient
@@ -463,6 +582,8 @@ def main() -> None:
             with torch.no_grad():
                 grad_A = model.basis_gradient(x, a, phi)
             step_max = model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
+            if args.circular_mask:
+                model.constrain_basis_with_mask_(b_mask)
             step_max_value = float(step_max)
 
             if step_max_value > target:
@@ -470,10 +591,10 @@ def main() -> None:
             else:
                 eta *= 1.02
 
-            batch_mean_energy = sum(batch_energies) / len(batch_energies)
+            batch_mean_energy = sum(e[0] for e in batch_energies) / len(batch_energies)
             for e in batch_energies:
                 energy_history.append(e)
-                epoch_energies.append(e)
+                epoch_energies.append(e[0])
 
             trial_before = trial
             trial += n_in_batch

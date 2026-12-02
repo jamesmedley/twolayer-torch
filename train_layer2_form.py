@@ -35,6 +35,7 @@ from data import (
     learn_whitening,
     load_bsd500_npy_dir,
     load_raw_dataset,
+    make_circular_mask,
 )
 from models.layer1 import Layer1, Layer1Config
 from models.form_model import FormConfig, FormModel
@@ -135,15 +136,6 @@ def _parse_args() -> argparse.Namespace:
         help="Random seed for data sampling and basis initialisation.",
     )
     parser.add_argument(
-        "--bsd500-rotation-range",
-        type=float,
-        nargs=2,
-        default=(50.0, 360.0),
-        metavar=("MIN", "MAX"),
-        help="BSD500 total rotation angle range in degrees, sampled uniformly per clip "
-        "(default 50 360). Pass 360 360 for the previous fixed full-360 behaviour.",
-    )
-    parser.add_argument(
         "--n-stats-clips",
         type=int,
         default=2000,
@@ -191,6 +183,29 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Initialise only the basis from a B.npy file.",
+    )
+    parser.add_argument(
+        "--circular-mask",
+        action="store_true",
+        help="Apply a circular spatial mask to training data and basis "
+        "functions (BSD500 only). Must match the mask used to train layer 1.",
+    )
+    parser.add_argument(
+        "--mask-radius",
+        type=float,
+        default=config.LAYER1_MASK_RADIUS,
+        help="Radius of the circular mask in pixels (default 15 for a "
+        "32x32 patch). Only applies with --circular-mask.",
+    )
+    parser.add_argument(
+        "--enlarged-patch-size",
+        type=int,
+        default=None,
+        help="Size of the enlarged patch extracted before rotation. If set "
+        "and larger than --patch-size, an enlarged patch is rotated about its "
+        "centre and the central --patch-size region is cropped. Defaults to "
+        "patch_size + MASK_PADDING when --circular-mask is set; otherwise "
+        "disabled.",
     )
     return parser.parse_args()
 
@@ -349,6 +364,13 @@ def main() -> None:
     )
     use_bsd500 = bool(npy_files and not has_chunks)
 
+    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    w_mask = None
+    b_mask = None
+    mask_np = None
+    mask_sum = 1.0
+    enlarged_patch_size = args.enlarged_patch_size
+
     if use_bsd500:
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
         print(
@@ -362,6 +384,23 @@ def main() -> None:
             right=config.CROP_MARGIN_LR,
             bottom=config.CROP_MARGIN_BOTTOM,
         )
+
+        mask_np = None
+        if args.circular_mask:
+            mask_np = make_circular_mask(args.patch_size, args.mask_radius)
+            if enlarged_patch_size is None:
+                enlarged_patch_size = (
+                    args.patch_size + config.LAYER1_MASK_PADDING
+                )
+
+        whitening = learn_whitening(
+            raw,
+            args.patch_size,
+            params=WhiteningParams(),
+            rng=data_rng,
+            margins=margins,
+            mask=mask_np,
+        )
     elif has_chunks:
         # Natural-movie chunks: pre-baked video, rotation already baked in.
         print(f"Detected natural-movie chunks in {chunk_dir}.")
@@ -372,6 +411,13 @@ def main() -> None:
             right=config.CROP_MARGIN_LR,
             bottom=config.CROP_MARGIN_BOTTOM,
         )
+        whitening = learn_whitening(
+            raw,
+            args.patch_size,
+            params=WhiteningParams(),
+            rng=data_rng,
+            margins=margins,
+        )
     else:
         raise SystemExit(
             f"No valid data source found in {args.data_root}. "
@@ -380,17 +426,28 @@ def main() -> None:
             "a different --data-root."
         )
 
-    whitening = learn_whitening(
-        raw,
-        args.patch_size,
-        params=WhiteningParams(),
-        rng=data_rng,
-        margins=margins,
-    )
     whitening.save_npz(
         args.output_dir / f"whitening_patch{args.patch_size}.npz"
     )
     whitening.to(device)
+
+    # Build whitening-space mask operators for the circular mask.
+    if args.circular_mask and use_bsd500:
+        m_flat = mask_np.reshape(-1).astype(np.float64)
+        if enlarged_patch_size is None:
+            enlarged_patch_size = (
+                args.patch_size + config.LAYER1_MASK_PADDING
+            )
+        m_t = torch.from_numpy(m_flat).to(
+            device=whitening.image_mean.device,
+            dtype=whitening.image_mean.dtype,
+        )
+        D = whitening.dewhiten_matrix  # (P^2, M)
+        W = whitening.whiten_matrix    # (M, P^2)
+        # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
+        w_mask = (D.T * m_t[None, :]) @ W.T
+        # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
+        b_mask = (W * m_t[None, :]) @ D
 
     # ---- Frozen layer-1 model -------------------------------------
     layer_config = Layer1Config()
@@ -400,6 +457,8 @@ def main() -> None:
         noise_weights=whitening.I_noise_factors,
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
+        w_mask=w_mask,
+        mask_sum=mask_sum,
     ).to(device)
 
     resume_basis = None
@@ -429,6 +488,12 @@ def main() -> None:
     if a_path.exists():
         _load_layer1_basis(layer1, a_path)
         print(f"Loaded layer-1 basis from {a_path}")
+        if args.circular_mask and b_mask is not None:
+            layer1.constrain_basis_with_mask_(b_mask)
+            print(
+                f"Constrained layer-1 basis with circular mask "
+                f"(radius={args.mask_radius}px)."
+            )
     else:
         raise FileNotFoundError(
             f"No layer-1 basis A.npy found in {args.output_dir}. "
@@ -452,6 +517,8 @@ def main() -> None:
                 margins=margins,
                 seed=args.seed,
                 image_size=config.BSD500_IMAGE_SIZE,
+                enlarged_patch_size=enlarged_patch_size,
+                mask=mask_np,
             )
         else:
             stream_for_stats = Layer1ClipStream(
@@ -537,7 +604,8 @@ def main() -> None:
             margins=margins,
             seed=args.seed,
             image_size=config.BSD500_IMAGE_SIZE,
-            rotation_range_deg=args.bsd500_rotation_range,
+            enlarged_patch_size=enlarged_patch_size,
+            mask=mask_np,
         )
     else:
         stream = Layer1ClipStream(
@@ -578,6 +646,12 @@ def main() -> None:
         f"basis functions: {n_updates} updates/epoch in {n_batches} inference "
         f"batches, {len(epoch_schedule)} epochs."
     )
+
+    if args.circular_mask:
+        print(
+            f"Circular mask: radius={args.mask_radius}px, "
+            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+        )
 
     start_time = time.perf_counter()
 

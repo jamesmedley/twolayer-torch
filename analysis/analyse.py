@@ -6,8 +6,8 @@ Run from the ``twolayer-torch`` directory:
 
 The script reads ``analysis/checkpoints/A.npy`` and a saved whitening
 ``.npz`` file, then writes stable-named figures to ``analysis/output``.
-Basis functions are shown both dewhitened and zero-phase, including the
-full-basis mosaic of the learned basis functions.
+Basis functions are shown dewhitened, including the full-basis mosaic of
+the learned basis functions.
 Raw-data sections are skipped automatically when no chunks can be found.
 """
 
@@ -34,6 +34,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import config
+from data.bsd500_io import load_bsd500_npy_dir
+from data.bsd500_video import BSD500CropMargins, sample_bsd500_clips
 from data.sampling import CropMargins, sample_clips, sample_patches_from_chunk
 from data.transforms import Whitening
 from data.video_loading import load_raw_dataset
@@ -135,6 +137,92 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip the Fourier power-spectrum analysis of the basis functions.",
     )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="natural_movies",
+        choices=("natural_movies", "bsd500"),
+        help="Dataset to use for analysis.",
+    )
+    parser.add_argument(
+        "--bsd500-root",
+        type=Path,
+        default=config.BSD500_NPY_DIR,
+        help="Directory containing BSD500 .npy stills (used when --dataset bsd500).",
+    )
+    parser.add_argument(
+        "--n-components",
+        type=int,
+        default=5,
+        help="Number of layer-2 motion components to visualise (0 disables).",
+    )
+    parser.add_argument(
+        "--n-trajectories",
+        type=int,
+        default=12,
+        help="Number of first-layer coefficient trajectories to plot (0 disables).",
+    )
+    parser.add_argument(
+        "--video-index",
+        type=int,
+        default=None,
+        help="Index of the video/chunk to analyse (random via --seed if unset).",
+    )
+    parser.add_argument(
+        "--amplitude-distribution",
+        action="store_true",
+        help="Plot the average layer-1 amplitude distribution over a batch of "
+        "randomly sampled videos and compare it to a Laplacian.",
+    )
+    parser.add_argument(
+        "--n-batch-videos",
+        type=int,
+        default=16,
+        help="Number of randomly sampled videos in the amplitude-distribution "
+        "batch (used with --amplitude-distribution).",
+    )
+    parser.add_argument(
+        "--phase-shift-max",
+        type=float,
+        default=4.0 * math.pi / 5.0,
+        help="Maximum phase shift (radians) applied per component.",
+    )
+    parser.add_argument(
+        "--quiver-spacing",
+        type=int,
+        default=4,
+        help="Grid spacing (pixels) for the motion vector field.",
+    )
+    parser.add_argument(
+        "--quiver-scale",
+        type=float,
+        default=10.0,
+        help="Display magnification applied to motion-vector arrows.",
+    )
+    parser.add_argument(
+        "--match-patch",
+        type=int,
+        default=6,
+        help="Local patch size (pixels) for displacement matching.",
+    )
+    parser.add_argument(
+        "--search-range",
+        type=int,
+        default=4,
+        help="Maximum displacement search range (pixels) for matching.",
+    )
+    parser.add_argument(
+        "--directions",
+        type=str,
+        default="both",
+        choices=("both", "positive", "negative"),
+        help="Phase-shift directions to visualise for motion vectors.",
+    )
+    parser.add_argument(
+        "--no-motion",
+        action="store_true",
+        help="Skip all layer-2 motion analyses (components, vectors, activations).",
+    )
     return parser.parse_args()
 
 
@@ -221,6 +309,13 @@ def load_basis(path: Path, n_input_dims: int) -> torch.Tensor:
 
 
 def load_energy_history(checkpoints: Path) -> np.ndarray | None:
+    """Load layer-1 energy history.
+
+    Returns a 1D array of total energy (legacy `.npy` / checkpoints saved
+    before component logging) or a 2D array of shape ``(n, 4)`` with columns
+    ``(total, reconstruction, sparsity, slowness)`` for checkpoints saved
+    after component logging was added.
+    """
     path = checkpoints / "layer1_energy.npy"
     if path.is_file():
         return np.load(path)
@@ -783,6 +878,8 @@ def plot_basis_fourier_mosaic(
     if n_filters == 0:
         raise ValueError("No power spectra to display.")
 
+    if n_cols <= 0:
+        n_cols = int(np.ceil(np.sqrt(n_filters)))
     n_cols = min(max(int(n_cols), 1), n_filters)
     n_rows = int(np.ceil(n_filters / n_cols))
 
@@ -791,7 +888,7 @@ def plot_basis_fourier_mosaic(
             border + n_rows * (height + border),
             border + n_cols * (width + border),
         ),
-        -1.0,
+        1.0,
         dtype=np.float64,
     )
     for index in range(n_filters):
@@ -799,13 +896,16 @@ def plot_basis_fourier_mosaic(
         row_start = border + row * (height + border)
         col_start = border + column * (width + border)
         values = power_spectra[:, :, index]
+        scale = float(np.max(values))
+        if scale > 0:
+            values = values / scale
         canvas[
             row_start : row_start + height,
             col_start : col_start + width,
         ] = values
 
-    vmin = float(canvas.min())
-    vmax = float(canvas.max())
+    vmin = 0.0
+    vmax = 1.0
 
     fig, axis = plt.subplots(figsize=(0.55 * n_cols, 0.55 * n_rows))
     axis.imshow(
@@ -935,13 +1035,84 @@ def plot_frequency_histogram(
 def plot_layer1_energy(
     history: np.ndarray,
     output_path: Path,
+    window: int = 100,
 ) -> None:
+    """Plot energy history with a moving-average smoothed curve.
+
+    If ``history`` is a 1D array (legacy total-energy history, or layer-2
+    energy history) a single total-energy panel is drawn. If ``history`` is a
+    2D array of shape ``(n, 4)`` with columns
+    ``(total, reconstruction, sparsity, slowness)`` a 2x2 panel figure is
+    drawn showing all four components over training iterations.
+    """
+    history = np.asarray(history, dtype=np.float64)
+    if history.size == 0:
+        return
+
+    def _moving_average(values: np.ndarray, win: int) -> tuple[np.ndarray, np.ndarray]:
+        kernel = np.ones(max(1, int(win))) / max(1, int(win))
+        if values.size >= kernel.size:
+            smoothed = np.convolve(values, kernel, mode="valid")
+            smooth_xs = np.arange(kernel.size, len(values) + 1)
+        else:
+            smoothed = values.copy()
+            smooth_xs = np.arange(1, len(values) + 1)
+        return smoothed, smooth_xs
+
+    xs = np.arange(1, len(history) + 1)
+
+    if history.ndim == 2 and history.shape[1] >= 4:
+        cols = [
+            ("Total energy", history[:, 0], "tab:blue"),
+            ("Reconstruction", history[:, 1], "tab:orange"),
+            ("Sparsity", history[:, 2], "tab:green"),
+            ("Slowness", history[:, 3], "tab:red"),
+        ]
+        fig, axes = plt.subplots(2, 2, figsize=(10, 8))
+        axes = axes.reshape(-1)
+        for ax, (label, values, color) in zip(axes, cols):
+            smoothed, smooth_xs = _moving_average(values, window)
+            ax.plot(xs, values, color="gray", alpha=0.35, linewidth=0.8, label="raw")
+            ax.plot(
+                smooth_xs,
+                smoothed,
+                color=color,
+                linewidth=1.8,
+                label=f"smoothed (window={int(window)})",
+            )
+            ax.set_xlabel("Basis update")
+            ax.set_ylabel("Energy per clip-frame")
+            ax.set_title(label)
+            ax.grid(True, alpha=0.3)
+            ax.legend(fontsize=8, loc="best")
+        fig.suptitle("Layer-1 basis training energy components")
+        fig.tight_layout(rect=[0, 0.03, 1, 0.95])
+        save_figure(fig, output_path)
+        return
+
+    # Legacy single-panel total-energy plot (layer-2 reuse / old .npy files).
+    smoothed, smooth_xs = _moving_average(history[:, 0] if history.ndim == 2 else history, window)
     fig, axis = plt.subplots(figsize=(7, 4))
-    axis.plot(np.arange(1, len(history) + 1), history)
+    axis.plot(
+        xs,
+        history[:, 0] if history.ndim == 2 else history,
+        color="gray",
+        alpha=0.35,
+        linewidth=0.8,
+        label="raw",
+    )
+    axis.plot(
+        smooth_xs,
+        smoothed,
+        color="tab:blue",
+        linewidth=1.8,
+        label=f"smoothed (window={int(window)})",
+    )
     axis.set_xlabel("Basis update")
     axis.set_ylabel("Energy per clip-frame")
     axis.set_title("Layer-1 basis training")
-    axis.grid(True)
+    axis.grid(True, alpha=0.3)
+    axis.legend(fontsize=8, loc="best")
     fig.tight_layout()
     save_figure(fig, output_path)
 
@@ -1558,8 +1729,6 @@ def plot_motion_vector_field(
     k: int,
     direction: str,
     output_path: Path,
-    gx: np.ndarray | None = None,
-    gy: np.ndarray | None = None,
     scale_px_per_frame: float = 1.0,
     quiver_scale: float = 1.0,
 ) -> None:
@@ -1567,13 +1736,9 @@ def plot_motion_vector_field(
     fig, axis = plt.subplots(figsize=(6, 6))
     axis.imshow(orig_px, cmap="gray", vmin=0, vmax=1, origin="upper")
 
-    if gx is None or gy is None:
-        yy_plot, xx_plot = np.meshgrid(
-            np.arange(dx.shape[0]), np.arange(dx.shape[1]), indexing="ij"
-        )
-    else:
-        xx_plot = gx
-        yy_plot = gy
+    yy_plot, xx_plot = np.meshgrid(
+        np.arange(dx.shape[0]), np.arange(dx.shape[1]), indexing="ij"
+    )
 
     dx_plot = np.where(valid, dx, np.nan) * quiver_scale
     dy_plot = np.where(valid, dy, np.nan) * quiver_scale
@@ -2048,6 +2213,18 @@ def main() -> None:
         raise SystemExit("--clip-length must be positive.")
     if args.infer_iters < 0:
         raise SystemExit("--infer-iters must be non-negative.")
+    if args.n_components < 0:
+        raise SystemExit("--n-components must be non-negative.")
+    if args.n_trajectories < 0:
+        raise SystemExit("--n-trajectories must be non-negative.")
+    if args.n_batch_videos <= 0:
+        raise SystemExit("--n-batch-videos must be positive.")
+    if args.quiver_spacing <= 0:
+        raise SystemExit("--quiver-spacing must be positive.")
+    if args.match_patch <= 0:
+        raise SystemExit("--match-patch must be positive.")
+    if args.search_range < 0:
+        raise SystemExit("--search-range must be non-negative.")
 
     checkpoints = args.checkpoints
     basis_path = checkpoints / "A.npy"
@@ -2065,10 +2242,17 @@ def main() -> None:
     basis = load_basis(basis_path, whitening.M).to(device)
 
     print(f"Device: {device}")
+    print(f"Dataset: {args.dataset}")
     print(f"Checkpoints: {checkpoints}")
     print(f"Output: {args.output}")
-    print(f"Whitening: {whitening_path} (M={whitening.M})")
+    print(f"Whitening: {whitening_path} (patch={whitening.patch_size}, M={whitening.M})")
     print(f"Basis: {tuple(basis.shape)} complex")
+
+    if whitening.patch_size != config.PATCH_SIZE:
+        print(
+            f"Warning: whitening patch_size={whitening.patch_size} differs "
+            f"from config.PATCH_SIZE={config.PATCH_SIZE}."
+        )
 
     # Inference starts from random coefficients, so seed Torch to keep repeated
     # analyses of the same checkpoint deterministic.
@@ -2081,16 +2265,13 @@ def main() -> None:
     )
 
     dewhiten = whitening.dewhiten_matrix.detach().cpu().numpy()
-    zerophase = whitening.zerophase_matrix.detach().cpu().numpy()
     dewhitened_flat = dewhiten @ basis.detach().cpu().numpy()
-    zerophase_flat = zerophase @ dewhitened_flat
     pixel_shape = (
         whitening.patch_size,
         whitening.patch_size,
         basis.shape[1],
     )
     dewhitened_pixels = dewhitened_flat.reshape(pixel_shape)
-    zerophase_pixels = zerophase_flat.reshape(pixel_shape)
 
     plot_basis_grid(
         dewhitened_pixels,
@@ -2107,34 +2288,6 @@ def main() -> None:
         phase_style="gray",
         title="First-layer complex basis functions (paper style)",
     )
-    plot_basis_grid(
-        zerophase_pixels,
-        args.output / "basis_grid_zerophase.png",
-        n_show=args.n_show,
-        n_cols=args.n_cols,
-        phase_style="alpha",
-        title="First-layer complex basis functions (zero-phase)",
-    )
-    plot_basis_grid(
-        zerophase_pixels,
-        args.output / "basis_grid_zerophase_paper.png",
-        n_show=args.n_show,
-        n_cols=args.n_cols,
-        phase_style="gray",
-        title="First-layer complex basis functions (zero-phase, paper style)",
-    )
-    plot_basis_mosaic(
-        dewhitened_pixels,
-        args.output / "basis_mosaic_dewhitened.png",
-        n_cols=args.mosaic_cols,
-        title="Dewhitened first-layer complex basis functions",
-    )
-    plot_basis_mosaic(
-        zerophase_pixels,
-        args.output / "basis_mosaic_zerophase.png",
-        n_cols=args.mosaic_cols,
-        title="Zero-phase first-layer complex basis functions",
-    )
     plot_basis_mosaic(
         dewhitened_pixels,
         args.output / "basis_grid_full_dewhitened.png",
@@ -2142,26 +2295,15 @@ def main() -> None:
         components=("real",),
         title="Dewhitened first-layer basis functions (real part)",
     )
-    plot_basis_mosaic(
-        zerophase_pixels,
-        args.output / "basis_grid_full_zerophase.png",
-        n_cols=args.mosaic_cols,
-        components=("real",),
-        title="Zero-phase first-layer basis functions (real part)",
-    )
 
     # ---- Fourier power-spectrum analysis of layer-1 basis functions -------
+    fourier_spectra = None
+    orientations = None
+    frequencies = None
     if not args.no_fourier:
         patch_size = whitening.patch_size
         fourier_spectra = compute_fourier_spectra(
             dewhitened_pixels, patch_size
-        )
-        plot_basis_fourier_grid(
-            fourier_spectra,
-            args.output / "basis_fourier_grid.png",
-            n_show=args.n_show,
-            n_cols=args.n_cols,
-            title="Layer-1 basis functions: Fourier power spectra (dewhitened)",
         )
         plot_basis_fourier_mosaic(
             fourier_spectra,
@@ -2199,6 +2341,17 @@ def main() -> None:
     else:
         print("Skipping layer-1 energy plot: no energy history found.")
 
+    # ---- Spatial locations and Fourier peaks (for phase-shift components) --
+    locations = basis_spatial_locations(dewhitened_pixels)
+    peaks = None
+    if fourier_spectra is not None:
+        peaks = basis_fourier_peaks(fourier_spectra, whitening.patch_size)
+        n_single_peak = int(peaks[4].sum())
+        print(
+            f"Fourier peaks: {n_single_peak}/{peaks[4].size} filters with a "
+            f"single dominant peak."
+        )
+
     # ---- Layer-2 basis and energy figures --------------------------------
     patch_size = whitening.patch_size
     layer1_n_features = int(basis.shape[1])
@@ -2210,6 +2363,7 @@ def main() -> None:
     motion_model = None
     loga_means = None
     loga_factors = None
+    D_np = None
 
     if b_path.is_file():
         B = _load_real_basis(
@@ -2219,19 +2373,6 @@ def main() -> None:
             B.detach().cpu().numpy().reshape(
                 patch_size, patch_size, config.LAYER2_K
             )
-        )
-        plot_real_basis_grid(
-            B_pixels,
-            args.output / "basis_grid_b.png",
-            n_show=args.n_show,
-            n_cols=args.n_cols,
-            title="Layer-2 form basis functions (B)",
-        )
-        plot_real_basis_mosaic(
-            B_pixels,
-            args.output / "basis_mosaic_b.png",
-            n_cols=args.mosaic_cols,
-            title="Layer-2 form basis functions (B)",
         )
         form_energy = _load_layer2_energy(
             checkpoints / "layer2_form_last.pt"
@@ -2255,7 +2396,8 @@ def main() -> None:
         form_model.set_basis_(B)
         form_model.eval()
 
-    if d_path.is_file():
+    motion_available = False
+    if d_path.is_file() and not args.no_motion:
         D = _load_real_basis(
             d_path, layer1_n_features, config.LAYER2_L
         ).to(device)
@@ -2263,19 +2405,6 @@ def main() -> None:
             D.detach().cpu().numpy().reshape(
                 patch_size, patch_size, config.LAYER2_L
             )
-        )
-        plot_real_basis_grid(
-            D_pixels,
-            args.output / "basis_grid_d.png",
-            n_show=args.n_show,
-            n_cols=args.n_cols,
-            title="Layer-2 motion basis functions (D)",
-        )
-        plot_real_basis_mosaic(
-            D_pixels,
-            args.output / "basis_mosaic_d.png",
-            n_cols=args.mosaic_cols,
-            title="Layer-2 motion basis functions (D)",
         )
         motion_energy = _load_layer2_energy(
             checkpoints / "layer2_motion_last.pt"
@@ -2298,12 +2427,19 @@ def main() -> None:
         ).to(device)
         motion_model.set_basis_(D)
         motion_model.eval()
+        D_np = D.detach().cpu().numpy()
+        motion_available = True
+    elif args.no_motion:
+        print("Motion analyses disabled via --no-motion.")
+    else:
+        print("Skipping motion analyses: D.npy not found in checkpoints.")
 
     if stats_path.is_file():
         stats = np.load(stats_path)
         loga_means = torch.from_numpy(stats["loga_means"]).to(device)
         loga_factors = torch.from_numpy(stats["loga_factors"]).to(device)
 
+    # ---- Dataset resolution ----------------------------------------------
     raw = None
     rng = np.random.default_rng(args.seed)
     if args.dataset == "natural_movies":
@@ -2399,8 +2535,6 @@ def main() -> None:
                     k,
                     direction,
                     vec_dir / f"component_{k:03d}_{direction}.png",
-                    gx=gx,
-                    gy=gy,
                     quiver_scale=args.quiver_scale,
                 )
 
@@ -2408,7 +2542,6 @@ def main() -> None:
     if raw is None:
         return
 
-    rng = np.random.default_rng(args.seed)
     margins = CropMargins(
         top=config.CROP_MARGIN_TOP,
         left=config.CROP_MARGIN_LR,
@@ -2416,96 +2549,227 @@ def main() -> None:
         bottom=config.CROP_MARGIN_BOTTOM,
     )
 
-    plot_whitening_patches(
-        raw,
-        whitening,
-        args.output / "whitening_patches.png",
-        args.n_whitened_patches,
-        rng,
-        margins,
-    )
+    # ---- Amplitude distribution over a batch of random videos --------------
+    if args.amplitude_distribution:
+        patch_size = int(whitening.patch_size)
+        try:
+            batch_clips = sample_batch_clips(
+                raw,
+                args,
+                rng,
+                margins,
+                patch_size,
+            )
+        except FileNotFoundError as exc:
+            print(f"Skipping amplitude distribution: {exc}")
+            batch_clips = None
+        if batch_clips is not None:
+            print(
+                f"Amplitude distribution: inferring {args.n_batch_videos} random "
+                f"videos (clip_length={args.clip_length}, patch={patch_size})..."
+            )
+            a_batch = infer_batch_amplitudes(
+                model,
+                whitening,
+                batch_clips,
+                device,
+                args.infer_iters,
+            )
+            plot_amplitude_distribution(
+                a_batch,
+                args.output / "amplitude_distribution.png",
+                n_videos=args.n_batch_videos,
+                title="Average layer-1 amplitude distribution",
+            )
+            print(
+                f"Saved {args.output / 'amplitude_distribution.png'} "
+                f"({a_batch.size:,} amplitude samples)."
+            )
 
-    if args.clip_length > raw.shape[1]:
-        print(
-            f"Skipping reconstruction: clip length {args.clip_length} exceeds "
-            f"the {raw.shape[1]} frames per chunk."
-        )
-        return
+    is_natural_movies = args.dataset == "natural_movies"
 
-    clip = sample_clips(
-        raw,
-        1,
-        args.clip_length,
-        whitening.patch_size,
-        rng,
-        margins=margins,
-    )[0]
-    x = whitening.whiten(torch.from_numpy(clip))
-    a, phi = model.infer(x, n_iters=args.infer_iters)
-    reconstruction = reconstruct(model, x, a, phi)
+    if raw is not None:
+        if is_natural_movies:
+            plot_whitening_patches(
+                raw,
+                whitening,
+                args.output / "whitening_patches.png",
+                args.n_whitened_patches,
+                rng,
+                margins,
+            )
 
-    x_np = x.detach().cpu().numpy()
-    reconstruction_np = reconstruction.detach().cpu().numpy()
-    mse = float(np.mean((x_np - reconstruction_np) ** 2))
-    mean_amplitude = float(a.mean())
-    active_fraction = float((a > 0.2).sum()) / a.numel()
+            if args.clip_length > raw.shape[1]:
+                print(
+                    f"Skipping reconstruction: clip length {args.clip_length} exceeds "
+                    f"the {raw.shape[1]} frames per chunk."
+                )
+                return
 
-    print(f"Layer-1-only MSE (whitened space): {mse:.4f}")
-    print(
-        f"Mean amplitude: {mean_amplitude:.4f}, fraction active (a > 0.2): "
-        f"{active_fraction:.3f}"
-    )
+            clip = sample_clips(
+                raw,
+                1,
+                args.clip_length,
+                whitening.patch_size,
+                rng,
+                margins=margins,
+            )[0]
+        else:
+            # BSD500: raw is already a rotating clip (T, P, P).
+            clip = raw
 
-    original_video = (
-        whitening.dewhiten(x).detach().cpu().numpy()
-    )
-    reconstruction_video = (
-        whitening.dewhiten(reconstruction).detach().cpu().numpy()
-    )
-    save_reconstruction_gif(
-        original_video,
-        reconstruction_video,
-        args.output / "reconstruction_layer1_only.gif",
-        left_title="Original",
-        right_title="Layer-1-only reconstruction",
-    )
-
-    # ---- Full two-layer reconstruction -----------------------------------
-    if (
-        form_model is not None
-        and motion_model is not None
-        and loga_means is not None
-        and loga_factors is not None
-    ):
-        x_hat = reconstruct_two_layer(
-            model,
-            form_model,
-            motion_model,
-            loga_means,
-            loga_factors,
-            x,
-            a,
-            phi,
-        )
+        x = whitening.whiten(torch.from_numpy(clip))
+        a, phi = model.infer(x, n_iters=args.infer_iters)
+        reconstruction = reconstruct(model, x, a, phi)
 
         x_np = x.detach().cpu().numpy()
-        x_hat_np = x_hat.detach().cpu().numpy()
-        mse = float(np.mean((x_np - x_hat_np) ** 2))
-        print(f"Two-layer MSE (whitened space): {mse:.4f}")
+        reconstruction_np = reconstruction.detach().cpu().numpy()
+        mse = float(np.mean((x_np - reconstruction_np) ** 2))
+        mean_amplitude = float(a.mean())
+        active_fraction = float((a > 0.2).sum()) / a.numel()
+
+        print(f"Layer-1-only MSE (whitened space): {mse:.4f}")
+        print(
+            f"Mean amplitude: {mean_amplitude:.4f}, fraction active (a > 0.2): "
+            f"{active_fraction:.3f}"
+        )
 
         original_video = (
             whitening.dewhiten(x).detach().cpu().numpy()
         )
         reconstruction_video = (
-            whitening.dewhiten(x_hat).detach().cpu().numpy()
+            whitening.dewhiten(reconstruction).detach().cpu().numpy()
         )
         save_reconstruction_gif(
             original_video,
             reconstruction_video,
-            args.output / "reconstruction_two_layer.gif",
+            args.output / "reconstruction_layer1_only.gif",
             left_title="Original",
-            right_title="Two-layer reconstruction",
+            right_title="Layer-1-only reconstruction",
         )
+
+        # ---- Figure 7 right / trajectories / activations -----------------
+        video_index_display = (
+            args.video_index if args.video_index is not None else "random"
+        )
+
+        # Video trajectories (first layer).
+        if args.n_trajectories > 0:
+            video_clip = load_example_video(
+                raw, args.video_index, args.seed
+            )
+            a_vid, phi_vid = infer_video(
+                model, video_clip, whitening, args.infer_iters
+            )
+            phi_unwrapped, active_mask = unwrap_trajectories(phi_vid, a_vid)
+            indices = select_trajectory_coefficients(
+                a_vid, phi_vid, peaks, args.n_trajectories
+            )
+
+            traj_dir = args.output / "phase_trajectories"
+            traj_dir.mkdir(parents=True, exist_ok=True)
+            plot_trajectories(
+                a_vid,
+                phi_vid,
+                indices,
+                peaks,
+                traj_dir / f"video_{video_index_display}.png",
+            )
+
+            # Population heatmap: amplitude for all coefficients across time.
+            heat_dir = traj_dir
+            fig_hm, ax_hm = plt.subplots(figsize=(10, 4))
+            im = ax_hm.imshow(
+                a_vid.T,
+                aspect="auto",
+                origin="lower",
+                cmap="viridis",
+                vmin=0,
+                vmax=float(np.percentile(a_vid, 99)),
+            )
+            ax_hm.set_xlabel("Frame index")
+            ax_hm.set_ylabel("Layer-1 coefficient")
+            ax_hm.set_title("Population amplitude across time")
+            fig_hm.colorbar(im, ax=ax_hm, label="Amplitude")
+            fig_hm.tight_layout()
+            save_figure(fig_hm, heat_dir / f"video_{video_index_display}_heatmap.png")
+
+        # Motion activations (second layer).
+        if motion_available:
+            # Re-infer on the trajectory clip for consistency.
+            a_vid, phi_vid = infer_video(
+                model, video_clip if args.n_trajectories > 0 else load_example_video(raw, args.video_index, args.seed),
+                whitening,
+                args.infer_iters,
+            )
+            w = infer_motion_activations(
+                model, motion_model, a_vid, phi_vid, device
+            )
+
+            act_dir = args.output / "motion_activations"
+            act_dir.mkdir(parents=True, exist_ok=True)
+            act_indices = select_activation_components(w, args.n_components)
+
+            ground_truth_omega = 2.0 * math.pi / 64.0
+            plot_motion_activations(
+                w,
+                act_indices,
+                ground_truth_omega,
+                act_dir / "activations.png",
+            )
+
+            for k in act_indices:
+                fig_k, ax_k = plt.subplots(figsize=(6, 3))
+                ax_k.plot(
+                    np.arange(w.shape[0]),
+                    w[:, k],
+                    color="tab:blue",
+                    linewidth=1.5,
+                )
+                ax_k.axhline(0, color="k", ls=":", linewidth=0.8)
+                ax_k.set_xlabel("Frame index")
+                ax_k.set_ylabel(f"w[{k}, t]")
+                ax_k.set_title(f"Motion component {k} activation")
+                ax_k.grid(True, alpha=0.3)
+                fig_k.tight_layout()
+                save_figure(fig_k, act_dir / f"component_{k:03d}.png")
+
+        # ---- Full two-layer reconstruction ---------------------------------
+        if (
+            form_model is not None
+            and motion_model is not None
+            and loga_means is not None
+            and loga_factors is not None
+        ):
+            x_hat = reconstruct_two_layer(
+                model,
+                form_model,
+                motion_model,
+                loga_means,
+                loga_factors,
+                x,
+                a,
+                phi,
+            )
+
+            x_np = x.detach().cpu().numpy()
+            x_hat_np = x_hat.detach().cpu().numpy()
+            mse = float(np.mean((x_np - x_hat_np) ** 2))
+            print(f"Two-layer MSE (whitened space): {mse:.4f}")
+
+            original_video = (
+                whitening.dewhiten(x).detach().cpu().numpy()
+            )
+            reconstruction_video = (
+                whitening.dewhiten(x_hat).detach().cpu().numpy()
+            )
+            save_reconstruction_gif(
+                original_video,
+                reconstruction_video,
+                args.output / "reconstruction_two_layer.gif",
+                left_title="Original",
+                right_title="Two-layer reconstruction",
+            )
 
 
 if __name__ == "__main__":
