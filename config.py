@@ -125,4 +125,6 @@ LAYER2_SAVE_EVERY = 1
 # ---------------------------------------------------------------------------
 BSD500_DATA_ROOT = Path(os.environ.get("BSD500_DATA_ROOT", str(_PROJECT_ROOT / "bsd500")))
 BSD500_NPY_DIR = _PROJECT_ROOT / "bsd500-npy"
-BSD500_IMAGE_SIZE = 128          # canonical grayscale square size (matches natural movies)
+BSD500_IMAGE_SIZE = 256          # canonical grayscale square size (matches natural movies)
+BSD500_SUPER_SAMPLE_FACTOR = 4   # subpixel supersampling factor for rotation sampler
+LAYER1_GAUSSIAN_NOISE_POOL_SIZE = 500   # pre-generated noise images when --gaussian-noise is set

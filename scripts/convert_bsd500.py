@@ -6,7 +6,7 @@ Run from the ``twolayer-torch`` directory:
 
 Mode:
 * ``images``  - decode each JPEG to grayscale float32 [0,1], resize to a
-                canonical square (default 128x128), write one ``.npy`` per
+                canonical square (default 256x256), write one ``.npy`` per
                 image into ``--output`` (default ``twolayer-torch/bsd500-npy``).
 
 Rotation is applied at sampling time by ``data.bsd500_video`` during training,
@@ -49,7 +49,7 @@ def _parse_args() -> argparse.Namespace:
         "--size",
         type=int,
         default=config.BSD500_IMAGE_SIZE,
-        help="Canonical square size for each still (default 128).",
+        help="Canonical square size for each still (default 256).",
     )
     parser.add_argument(
         "--seed",

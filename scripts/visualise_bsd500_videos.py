@@ -10,7 +10,7 @@ Rotation happens at sampling time - no stored chunk files are required.
 Run from the ``twolayer-torch`` directory:
 
     python scripts/visualise_bsd500_videos.py --source bsd500-npy \
-        --n-clips 6 --frames 8 --patch-size 20 --out out.png \
+        --n-clips 6 --frames 8 --patch-size 32 --out out.png \
         --gif-out out.gif
 """
 

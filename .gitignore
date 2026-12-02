@@ -1,6 +1,7 @@
 # Data directories
 /natural-movies
 /bsd500*
+/unsplash
 
 # General 
 __pycache__/

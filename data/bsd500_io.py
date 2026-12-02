@@ -31,7 +31,7 @@ except ImportError as exc:  # pragma: no cover - Pillow is only needed for conve
         "Pillow is required to read BSD500 JPEGs. Install it with `pip install Pillow`."
     ) from exc
 
-_DEFAULT_IMAGE_SIZE = 128
+_DEFAULT_IMAGE_SIZE = 256
 
 
 def list_bsd500_images(image_dir: str | Path) -> list[Path]:

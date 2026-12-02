@@ -1085,6 +1085,955 @@ def save_reconstruction_gif(
     print(f"Saved {output_path}")
 
 
+def save_reconstruction_quad_gif(
+    pairs: list[tuple[np.ndarray, np.ndarray]],
+    output_path: Path,
+    *,
+    left_title: str,
+    right_title: str,
+    duration_ms: int = 100,
+) -> None:
+    """Save four (original, reconstruction) video pairs as one quad GIF.
+
+    ``pairs`` must contain four entries, each ``(original, reconstruction)``
+    with shape ``(T, H, W)``. The figure is a 4x2 grid: rows are videos,
+    columns are original vs reconstruction. One GIF frame per time step.
+    """
+    if len(pairs) != 4:
+        raise ValueError(
+            f"Expected 4 (original, reconstruction) pairs, got {len(pairs)}."
+        )
+    n_frames = pairs[0][0].shape[0]
+    all_originals = np.stack([p[0] for p in pairs])
+    all_reconstructions = np.stack([p[1] for p in pairs])
+    vmin = float(min(all_originals.min(), all_reconstructions.min()))
+    vmax = float(max(all_originals.max(), all_reconstructions.max()))
+
+    frames: list[Image.Image] = []
+    for frame in range(n_frames):
+        fig, axes = plt.subplots(4, 2, figsize=(8, 8))
+        axes = np.atleast_2d(axes)
+        for j, (orig, recon) in enumerate(pairs):
+            axes[j, 0].imshow(
+                orig[frame], cmap="gray", vmin=vmin, vmax=vmax
+            )
+            axes[j, 0].axis("off")
+            axes[j, 1].imshow(
+                recon[frame], cmap="gray", vmin=vmin, vmax=vmax
+            )
+            axes[j, 1].axis("off")
+        axes[0, 0].set_title(left_title, fontsize=9)
+        axes[0, 1].set_title(right_title, fontsize=9)
+        for j in range(4):
+            axes[j, 0].set_ylabel(
+                f"Video {j + 1}", rotation=0, labelpad=45, fontsize=9
+            )
+        fig.tight_layout()
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format="png", dpi=100)
+        plt.close(fig)
+        buffer.seek(0)
+        with Image.open(buffer) as image:
+            frames.append(image.convert("RGB"))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(
+        output_path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration_ms,
+        loop=0,
+    )
+    print(f"Saved {output_path}")
+
+
+# ============================================================================
+# New analyses: Figure 7-style phase-shift components, motion vector fields,
+# video trajectories, motion activations, BSD500 support.
+# ============================================================================
+
+
+def basis_spatial_locations(dewhitened_pixels: np.ndarray) -> np.ndarray:
+    """Amplitude-weighted centroid of each dewhitened basis filter.
+
+    Returns ``(N, 2)`` float array of ``(y, x)`` patch-pixel coordinates.
+    Filters with near-zero amplitude yield NaN.
+    """
+    basis = np.asarray(dewhitened_pixels)
+    if basis.ndim != 3:
+        raise ValueError(
+            f"Expected dewhitened_pixels with shape (H, W, N), got "
+            f"{basis.shape}."
+        )
+    height, width, n_filters = basis.shape
+    yy, xx = np.mgrid[:height, :width]
+    locations = np.full((n_filters, 2), np.nan, dtype=np.float64)
+    for i in range(n_filters):
+        amp = np.abs(basis[:, :, i])
+        total = float(amp.sum())
+        if total <= 1e-12:
+            continue
+        locations[i, 0] = float((amp * yy).sum() / total)
+        locations[i, 1] = float((amp * xx).sum() / total)
+    return locations
+
+
+def basis_fourier_peaks(
+    spectra: np.ndarray, patch_size: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Dominant Fourier peak per filter.
+
+    Reuses the log-power spectra from :func:`compute_fourier_spectra`.
+    For each filter, finds the max-power pixel outside a small DC exclusion
+    region and reports its radius (cycles/pixel), angle (radians), peak
+    power, conjugate-symmetry ratio, and validity flag.
+
+    Returns ``(radii, angles, peak_powers, conjugate_ratios, valid)``, each
+    of shape ``(N,)``. Invalid filters have NaN radii and angles.
+    """
+    spectra = np.asarray(spectra)
+    if spectra.ndim != 3:
+        raise ValueError(
+            f"Expected spectra with shape (H, W, N), got {spectra.shape}."
+        )
+    height, width, n_filters = spectra.shape
+    cy, cx = height // 2, width // 2
+    yy, xx = np.mgrid[:height, :width]
+    dy = yy - cy
+    dx = xx - cx
+    radius = np.sqrt(dy ** 2 + dx ** 2)
+    angle = np.mod(np.arctan2(dy, dx), 2.0 * np.pi)
+
+    radii = np.full(n_filters, np.nan, dtype=np.float64)
+    angles = np.full(n_filters, np.nan, dtype=np.float64)
+    peak_powers = np.full(n_filters, -np.inf, dtype=np.float64)
+    conjugate_ratios = np.full(n_filters, np.nan, dtype=np.float64)
+    valid = np.zeros(n_filters, dtype=bool)
+
+    dc_radius = max(1.0, 0.05 * patch_size)
+
+    for i in range(n_filters):
+        power = spectra[:, :, i].copy()
+        power[radius <= dc_radius] = -np.inf
+        if not np.any(np.isfinite(power)):
+            continue
+        peak_idx = np.unravel_index(np.argmax(power), power.shape)
+        pr, pc = peak_idx
+        peak_power = float(power[pr, pc])
+        if not np.isfinite(peak_power) or peak_power <= 0:
+            continue
+
+        conj_pr = int(np.clip(2 * cy - pr, 0, height - 1))
+        conj_pc = int(np.clip(2 * cx - pc, 0, width - 1))
+        conj_power = float(power[conj_pr, conj_pc])
+        conj_ratio = conj_power / (peak_power + 1e-12)
+
+        radii[i] = float(radius[pr, pc]) / float(patch_size)
+        angles[i] = float(angle[pr, pc])
+        peak_powers[i] = peak_power
+        conjugate_ratios[i] = conj_ratio
+        valid[i] = True
+
+    return radii, angles, peak_powers, conjugate_ratios, valid
+
+
+def select_motion_components(D: np.ndarray, n_components: int) -> list[int]:
+    """Rank motion components by weight structure strength.
+
+    Components are ranked by the standard deviation of ``D[:, k]`` (strong,
+    structured weights) with a fallback to maximum absolute weight.
+    """
+    D = np.asarray(D)
+    n_components = int(n_components)
+    n_available = D.shape[1]
+    if n_components <= 0 or n_available == 0:
+        return []
+    n_components = min(n_components, n_available)
+
+    stds = D.std(axis=0)
+    max_abs = np.abs(D).max(axis=0)
+    scores = stds * (1.0 + max_abs)
+    order = np.argsort(-scores)
+    return [int(k) for k in order[:n_components]]
+
+
+def plot_phase_shift_component(
+    D: np.ndarray,
+    k: int,
+    locations: np.ndarray,
+    peaks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    output_path: Path,
+) -> None:
+    """Side-by-side spatial and frequency scatter panels for component ``k``."""
+    D = np.asarray(D)
+    weights = D[:, k]
+    vmax = float(np.max(np.abs(weights))) if weights.size else 1.0
+    if vmax <= 0:
+        vmax = 1.0
+
+    n_filters = D.shape[0]
+    if peaks is None:
+        radii = np.full(n_filters, np.nan)
+        angles = np.full(n_filters, np.nan)
+        valid = np.zeros(n_filters, dtype=bool)
+    else:
+        radii, angles, peak_powers, conjugate_ratios, valid = peaks
+
+    fig, (ax_spatial, ax_freq) = plt.subplots(
+        1, 2, figsize=(10, 5), gridspec_kw={"width_ratios": [1, 1.15]}
+    )
+
+    # ---- Spatial panel: points at filter locations -----------------------
+    xs = locations[:, 1]
+    ys = locations[:, 0]
+    valid_spatial = valid & np.isfinite(xs) & np.isfinite(ys)
+    ax_spatial.scatter(
+        xs[valid_spatial],
+        ys[valid_spatial],
+        c=weights[valid_spatial],
+        cmap="RdBu_r",
+        vmin=-vmax,
+        vmax=vmax,
+        s=30,
+        edgecolors="k",
+        linewidths=0.4,
+    )
+    ax_spatial.set_xlabel("x (patch pixels)")
+    ax_spatial.set_ylabel("y (patch pixels)")
+    ax_spatial.set_title(f"Component {k}: spatial weights")
+    ax_spatial.set_aspect("equal")
+    ax_spatial.invert_yaxis()  # image convention: y down
+
+    # ---- Frequency panel: points at (angle, radius) ----------------------
+    valid_freq = valid & np.isfinite(radii) & np.isfinite(angles)
+    ax_freq.scatter(
+        angles[valid_freq],
+        radii[valid_freq],
+        c=weights[valid_freq],
+        cmap="RdBu_r",
+        vmin=-vmax,
+        vmax=vmax,
+        s=30,
+        edgecolors="k",
+        linewidths=0.4,
+    )
+    ax_freq.set_xlabel("Orientation (radians)")
+    ax_freq.set_ylabel("Spatial frequency (cycles/pixel)")
+    ax_freq.set_title(f"Component {k}: frequency weights")
+    ax_freq.set_xlim(0, 2 * np.pi)
+    ax_freq.set_xticks([0, np.pi / 2, np.pi, 3 * np.pi / 2, 2 * np.pi])
+    ax_freq.set_xticklabels(["0", "π/2", "π", "3π/2", "2π"])
+
+    # Shared colour bar.
+    sc = ax_freq.collections[0] if ax_freq.collections else None
+    cbar = fig.colorbar(sc, ax=[ax_spatial, ax_freq], orientation="vertical")
+    cbar.set_label("Signed phase-shift weight")
+
+    n_valid = int(valid.sum())
+    fig.suptitle(
+        f"Phase-shift component {k} of {D.shape[1]} "
+        f"(vmax={vmax:.3f}, {n_valid}/{D.shape[0]} filters with valid peak)"
+    )
+    fig.tight_layout(rect=[0, 0.03, 1, 0.95])
+    save_figure(fig, output_path)
+
+
+# ---------------------------------------------------------------------------
+# Reference pattern and phase-shifted reconstruction
+# ---------------------------------------------------------------------------
+
+
+def make_reference_pattern(
+    patch_size: int,
+    n_gratings: int = 8,
+    seed: int = 0,
+) -> np.ndarray:
+    """Deterministic broadband reference image.
+
+    Superposes cosine gratings across orientations and spatial frequencies so
+    the spectrum is roughly flat across the patch. Values in [0, 1].
+    """
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:patch_size, :patch_size].astype(np.float64)
+    cy = (patch_size - 1) / 2.0
+    cx = (patch_size - 1) / 2.0
+    y = (yy - cy) / cx
+    x = (xx - cx) / cx
+
+    image = np.zeros((patch_size, patch_size), dtype=np.float64)
+    for _ in range(n_gratings):
+        angle = float(rng.uniform(0.0, 2.0 * np.pi))
+        freq = float(rng.uniform(0.05, 0.25))
+        phase = float(rng.uniform(0.0, 2.0 * np.pi))
+        kx = freq * np.cos(angle)
+        ky = freq * np.sin(angle)
+        image += np.cos(2.0 * np.pi * (kx * x + ky * y) + phase)
+
+    image /= n_gratings
+    image = (image - image.min()) / (image.max() - image.min() + 1e-12)
+    return image.astype(np.float32)
+
+
+def shifted_reconstruction(
+    model: Layer1,
+    whitening: Whitening,
+    image: np.ndarray,
+    D: np.ndarray,
+    k: int,
+    s: float,
+    infer_iters: int = 100,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Infer (a, phi) for ``image``, shift phi by ``s * D[:, k]``, reconstruct.
+
+    Returns ``(original_px, shifted_px)`` both in pixel space (dewhitened).
+    """
+    patch_size = whitening.patch_size
+    image = np.asarray(image, dtype=np.float32)
+    if image.shape != (patch_size, patch_size):
+        raise ValueError(
+            f"Expected image {(patch_size, patch_size)}, got {image.shape}."
+        )
+
+    x = whitening.whiten(image[None, None, :])  # (1, 1, M)
+    a, phi = model.infer_lbfgs(x, n_iters=infer_iters)  # (1, 1, N)
+
+    D = np.asarray(D, dtype=np.float32)
+    weights = torch.from_numpy(D[:, k]).to(a.device, dtype=a.dtype)
+    phi_tilde = phi + s * weights.reshape(1, 1, -1)
+
+    with torch.no_grad():
+        shifted = model.terms(x, a, phi_tilde).reconstruction
+
+    orig_px = whitening.dewhiten(x).detach().cpu().numpy()[0, 0]
+    shifted_px = whitening.dewhiten(shifted).detach().cpu().numpy()[0, 0]
+    return orig_px, shifted_px
+
+
+# ---------------------------------------------------------------------------
+# Motion vector field estimation
+# ---------------------------------------------------------------------------
+
+
+def _bilinear_sample(image: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.ndarray:
+    """Bilinear-sample ``image`` at float coords, edge-clamped."""
+    h, w = image.shape
+    sy = np.clip(sy, 0.0, h - 1)
+    sx = np.clip(sx, 0.0, w - 1)
+    y0 = np.floor(sy).astype(np.int64)
+    x0 = np.floor(sx).astype(np.int64)
+    y1 = np.minimum(y0 + 1, h - 1)
+    x1 = np.minimum(x0 + 1, w - 1)
+    wy = sy - y0
+    wx = sx - x0
+    Ia = image[y0, x0]
+    Ib = image[y0, x1]
+    Ic = image[y1, x0]
+    Id = image[y1, x1]
+    wa = (1 - wy) * (1 - wx)
+    wb = (1 - wy) * wx
+    wc = wy * (1 - wx)
+    wd = wy * wx
+    return wa * Ia + wb * Ib + wc * Ic + wd * Id
+
+
+def estimate_displacement_field(
+    orig: np.ndarray,
+    shifted: np.ndarray,
+    spacing: int = 4,
+    match_patch: int = 6,
+    search_range: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Estimate local displacement from ``orig`` to ``shifted``.
+
+    Block matching with MSE over an integer displacement search range,
+    bilinear sampling at subpixel offsets, and parabolic subpixel refinement.
+
+    Returns ``(gy, gx, dx, dy, valid, mse)`` where ``dx, dy`` are the
+    estimated displacements (in pixels) at each grid point ``(gy, gx)``.
+    """
+    orig = np.asarray(orig, dtype=np.float64)
+    shifted = np.asarray(shifted, dtype=np.float64)
+    h, w = orig.shape
+    half = match_patch // 2
+
+    ys = np.arange(half, h - half, spacing)
+    xs = np.arange(half, w - half, spacing)
+
+    n_y = len(ys)
+    n_x = len(xs)
+    gy, gx = np.meshgrid(ys, xs, indexing="ij")
+    dx = np.zeros((n_y, n_x), dtype=np.float64)
+    dy = np.zeros((n_y, n_x), dtype=np.float64)
+    valid = np.zeros((n_y, n_x), dtype=bool)
+    mse_field = np.full((n_y, n_x), np.inf, dtype=np.float64)
+
+    search_offsets = np.arange(-search_range, search_range + 1, dtype=np.float64)
+
+    py = np.arange(-half, half + 1, dtype=np.float64)
+    px = np.arange(-half, half + 1, dtype=np.float64)
+    pyy, pxx = np.meshgrid(py, px, indexing="ij")
+
+    for iy in range(n_y):
+        for ix in range(n_x):
+            cy0 = int(gy[iy, ix])
+            cx0 = int(gx[iy, ix])
+
+            ref = _bilinear_sample(orig, cy0 + pyy, cx0 + pxx)
+
+            best_mse = np.inf
+            best_dy = 0.0
+            best_dx = 0.0
+
+            for dy_s in search_offsets:
+                for dx_s in search_offsets:
+                    cand = _bilinear_sample(
+                        shifted, cy0 + dy_s + pyy, cx0 + dx_s + pxx
+                    )
+                    mse = float(np.mean((ref - cand) ** 2))
+                    if mse < best_mse:
+                        best_mse = mse
+                        best_dy = float(dy_s)
+                        best_dx = float(dx_s)
+
+            # Subpixel refinement: parabolic interpolation on 3x3 MSE.
+            if (
+                search_range >= 1
+                and -search_range < best_dy < search_range
+                and -search_range < best_dx < search_range
+            ):
+                mse_local = np.zeros((3, 3), dtype=np.float64)
+                for r in range(3):
+                    for c in range(3):
+                        oy = best_dy + (r - 1)
+                        ox = best_dx + (c - 1)
+                        cand = _bilinear_sample(
+                            shifted, cy0 + oy + pyy, cx0 + ox + pxx
+                        )
+                        mse_local[r, c] = float(np.mean((ref - cand) ** 2))
+
+                denom_y = (
+                    mse_local[0, 1] - 2 * mse_local[1, 1] + mse_local[2, 1]
+                )
+                denom_x = (
+                    mse_local[1, 0] - 2 * mse_local[1, 1] + mse_local[1, 2]
+                )
+                if abs(denom_y) > 1e-12:
+                    sub_dy = 0.5 * (mse_local[0, 1] - mse_local[2, 1]) / denom_y
+                else:
+                    sub_dy = 0.0
+                if abs(denom_x) > 1e-12:
+                    sub_dx = 0.5 * (mse_local[1, 0] - mse_local[1, 2]) / denom_x
+                else:
+                    sub_dx = 0.0
+
+                sub_dy = float(np.clip(sub_dy, -1.0, 1.0))
+                sub_dx = float(np.clip(sub_dx, -1.0, 1.0))
+                best_dy += sub_dy
+                best_dx += sub_dx
+                best_mse = float(mse_local[1, 1])
+
+            dx[iy, ix] = best_dx
+            dy[iy, ix] = best_dy
+            mse_field[iy, ix] = best_mse
+            valid[iy, ix] = True
+
+    # Ambiguity: mark invalid where MSE is flat (poor match).
+    if mse_field.size > 0 and np.any(np.isfinite(mse_field)):
+        finite_mse = mse_field[np.isfinite(mse_field)]
+        if finite_mse.size > 1:
+            mse_median = float(np.median(finite_mse))
+            mse_std = float(np.std(finite_mse))
+            threshold = mse_median + 3.0 * mse_std
+            valid &= mse_field <= threshold
+
+    return gy, gx, dx, dy, valid, mse_field
+
+
+def plot_motion_vector_field(
+    orig_px: np.ndarray,
+    shifted_px: np.ndarray,
+    dx: np.ndarray,
+    dy: np.ndarray,
+    valid: np.ndarray,
+    k: int,
+    direction: str,
+    output_path: Path,
+    gx: np.ndarray | None = None,
+    gy: np.ndarray | None = None,
+    scale_px_per_frame: float = 1.0,
+    quiver_scale: float = 1.0,
+) -> None:
+    """Reference image with quiver overlay of estimated motion vectors."""
+    fig, axis = plt.subplots(figsize=(6, 6))
+    axis.imshow(orig_px, cmap="gray", vmin=0, vmax=1, origin="upper")
+
+    if gx is None or gy is None:
+        yy_plot, xx_plot = np.meshgrid(
+            np.arange(dx.shape[0]), np.arange(dx.shape[1]), indexing="ij"
+        )
+    else:
+        xx_plot = gx
+        yy_plot = gy
+
+    dx_plot = np.where(valid, dx, np.nan) * quiver_scale
+    dy_plot = np.where(valid, dy, np.nan) * quiver_scale
+
+    axis.quiver(
+        xx_plot,
+        yy_plot,
+        dx_plot,
+        dy_plot,
+        color="red",
+        angles="xy",
+        scale_units="xy",
+        scale=scale_px_per_frame,
+        width=0.006,
+        headwidth=5,
+        headlength=7,
+    )
+
+    axis.set_xlabel("x (patch pixels)")
+    axis.set_ylabel("y (patch pixels)")
+    axis.set_title(
+        f"Motion vector field — component {k}, direction={direction}"
+    )
+    axis.set_aspect("equal")
+    axis.invert_yaxis()
+    fig.tight_layout()
+    save_figure(fig, output_path)
+
+
+# ---------------------------------------------------------------------------
+# Video trajectories (first layer)
+# ---------------------------------------------------------------------------
+
+
+def load_example_video(
+    raw: np.ndarray,
+    video_index: int | None,
+    seed: int,
+) -> np.ndarray:
+    """Select one ``(64, 20, 20)`` clip from the raw dataset.
+
+    If ``video_index`` is given, uses that chunk; otherwise samples a random
+    chunk via ``sample_clips`` with the provided seed.
+    """
+    # BSD500: raw is already a rotating clip (T, P, P).
+    if raw.ndim == 3:
+        return raw.astype(np.float32)
+
+    if video_index is not None:
+        video_index = int(video_index)
+        if video_index < 0 or video_index >= raw.shape[0]:
+            raise ValueError(
+                f"video_index={video_index} out of range [0, {raw.shape[0]})."
+            )
+        clip = raw[video_index]  # (64, 128, 128)
+        patch_size = 20
+        top = 15
+        left = 4
+        clip = clip[:, top : top + patch_size, left : left + patch_size]
+        return clip.astype(np.float32)
+
+    rng = np.random.default_rng(seed)
+    margins = CropMargins(top=15, left=4, right=4, bottom=4)
+    clips = sample_clips(raw, 1, 64, 20, rng, margins=margins)[0]
+    return clips
+
+
+def infer_video(
+    model: Layer1,
+    clip: np.ndarray,
+    whitening: Whitening,
+    infer_iters: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run layer-1 inference on a clip; return wrapped ``(a, phi)``."""
+    clip = np.asarray(clip, dtype=np.float32)
+    x = whitening.whiten(clip[None, :, :])  # (1, T, M)
+    a, phi = model.infer_lbfgs(x, n_iters=infer_iters)
+    return a[0].detach().cpu().numpy(), phi[0].detach().cpu().numpy()
+
+
+def sample_batch_clips(
+    raw: np.ndarray,
+    args: argparse.Namespace,
+    rng: np.random.Generator,
+    margins: CropMargins,
+    patch_size: int,
+) -> np.ndarray:
+    """Sample a batch of random video clips ``(n, T, P, P)`` from ``raw``.
+
+    For ``natural_movies``, clips are drawn from the 4D ``raw`` array via
+    :func:`data.sampling.sample_clips`. For ``bsd500``, ``raw`` is a single
+    rotating clip, so stills are re-loaded from ``--bsd500-root`` and clips are
+    generated at sampling time via :func:`data.bsd500_video.sample_bsd500_clips`.
+    """
+    n_videos = int(args.n_batch_videos)
+    clip_length = int(args.clip_length)
+
+    if args.dataset == "bsd500":
+        stills = load_bsd500_npy_dir(args.bsd500_root)
+        bsd500_margins = BSD500CropMargins(
+            top=config.CROP_MARGIN_TOP,
+            left=config.CROP_MARGIN_LR,
+            right=config.CROP_MARGIN_LR,
+            bottom=config.CROP_MARGIN_BOTTOM,
+        )
+        return sample_bsd500_clips(
+            stills,
+            n_videos,
+            clip_length,
+            patch_size,
+            rng,
+            margins=bsd500_margins,
+        )[0]
+
+    # natural_movies: raw has shape (n_chunks, T, H, W).
+    return sample_clips(
+        raw,
+        n_videos,
+        clip_length,
+        patch_size,
+        rng,
+        margins=margins,
+    )[0]
+
+
+def _laplacian_pdf(a: np.ndarray, b: float) -> np.ndarray:
+    """Half-Laplacian PDF for non-negative amplitudes ``exp(-a/b) / b``."""
+    return np.exp(-np.maximum(a, 0.0) / b) / max(b, 1e-12)
+
+
+def _gaussian_pdf(a: np.ndarray, mu: float, sigma: float) -> np.ndarray:
+    """Zero-centered Gaussian PDF evaluated at non-negative ``a``."""
+    sigma = max(sigma, 1e-12)
+    return np.exp(-0.5 * ((a - mu) / sigma) ** 2) / (sigma * np.sqrt(2.0 * np.pi))
+
+
+def plot_amplitude_distribution(
+    a: np.ndarray,
+    output_path: Path,
+    *,
+    n_videos: int,
+    title: str = "Average layer-1 amplitude distribution",
+) -> None:
+    """Histogram of flattened amplitudes vs. fitted Laplacian and Gaussian.
+
+    ``a`` is flattened over batch, time and features so the figure shows the
+    average amplitude distribution across the whole batch.
+    """
+    a = np.asarray(a, dtype=np.float64).ravel()
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        print("Skipping amplitude distribution plot: no finite amplitude samples.")
+        return
+
+    total = int(a.size)
+    mean = float(a.mean())
+    std = float(a.std())
+    frac_zero = float((a == 0.0).mean())
+    frac_active = float((a > 0.2).mean())
+    positive = a[a > 0]
+    b_scale = float(positive.mean()) if positive.size else float("nan")
+
+    hist_bins = np.logspace(np.log10(max(a.min(), 1e-8)), np.log10(a.max() + 1e-12), 60)
+    hist, bin_edges = np.histogram(a, bins=hist_bins, density=True)
+    keep = hist > 0
+    hist = hist[keep]
+    bin_centers = np.sqrt(bin_edges[:-1][keep] * bin_edges[1:][keep])
+    widths = np.diff(bin_edges)[keep]
+
+    xs = np.linspace(0.0, a.max() + 1e-9, 400)
+
+    fig, axis = plt.subplots(figsize=(7, 4.5))
+    axis.bar(
+        bin_centers,
+        hist,
+        width=widths * 0.9,
+        align="center",
+        alpha=0.6,
+        color="tab:blue",
+        edgecolor="k",
+        linewidth=0.4,
+        label="empirical",
+    )
+
+    if np.isfinite(b_scale) and b_scale > 0:
+        axis.plot(
+            xs,
+            _laplacian_pdf(xs, b_scale),
+            color="tab:red",
+            linewidth=2,
+            label=f"half-Laplacian b={b_scale:.3f}",
+        )
+    axis.plot(
+        xs,
+        _gaussian_pdf(xs, mean, std),
+        color="tab:green",
+        ls="--",
+        linewidth=2,
+        label=f"Gaussian mu={mean:.3f} sigma={std:.3f}",
+    )
+
+    axis.set_xscale("log")
+    axis.set_yscale("log")
+    axis.set_xlabel("Amplitude a")
+    axis.set_ylabel("Density")
+    axis.set_title(title)
+    axis.grid(True, alpha=0.3, which="both")
+    axis.legend(fontsize=8, loc="best")
+
+    stats = (
+        f"videos={n_videos}\n"
+        f"samples={total:,}\n"
+        f"mean={mean:.4f}\n"
+        f"std={std:.4f}\n"
+        f"frac zero={frac_zero:.3f}\n"
+        f"frac active (>0.2)={frac_active:.3f}\n"
+        f"Laplacian b={b_scale:.4f}"
+    )
+    axis.text(
+        0.98,
+        0.02,
+        stats,
+        transform=axis.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=8,
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
+    )
+
+    fig.tight_layout()
+    save_figure(fig, output_path)
+
+
+def infer_batch_amplitudes(
+    model: Layer1,
+    whitening: Whitening,
+    clips: np.ndarray,
+    device: torch.device,
+    n_iters: int,
+) -> np.ndarray:
+    """Whiten ``clips`` and infer layer-1 amplitudes; return flattened ``a``."""
+    x = whitening.whiten(torch.from_numpy(clips.astype(np.float32)))  # (B, T, M)
+    x = x.to(device)
+    with torch.no_grad():
+        a, _ = model.infer_lbfgs(x, n_iters=n_iters)
+    return a.detach().cpu().numpy().ravel()
+
+
+def select_trajectory_coefficients(
+    a: np.ndarray,
+    phi: np.ndarray,
+    peaks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    n: int,
+) -> list[int]:
+    """Select active coefficients with orientation/frequency diversity."""
+    a = np.asarray(a)
+    T, N = a.shape
+    n = int(n)
+    if n <= 0 or N == 0:
+        return []
+    n = min(n, N)
+
+    mean_amp = a.mean(axis=0)
+    active_fraction = (a > 0.2).mean(axis=0)
+
+    candidates = [
+        i for i in range(N) if active_fraction[i] >= 0.25
+    ]
+    candidates.sort(key=lambda i: -mean_amp[i])
+
+    angles = None
+    valid = None
+    if peaks is not None:
+        _, angles, _, _, valid = peaks
+    selected: list[int] = []
+    orientation_bins = np.zeros(8, dtype=int)
+
+    for i in candidates:
+        if len(selected) >= n:
+            break
+        if valid is not None and valid[i] and angles is not None and np.isfinite(angles[i]):
+            bin_idx = int(angles[i] / (2 * np.pi) * 8) % 8
+        else:
+            bin_idx = -1
+        if bin_idx >= 0 and orientation_bins[bin_idx] >= 2:
+            if len(selected) >= n // 2:
+                continue
+        selected.append(i)
+        if bin_idx >= 0:
+            orientation_bins[bin_idx] += 1
+
+    if len(selected) < n:
+        for i in candidates:
+            if i not in selected:
+                selected.append(i)
+                if len(selected) >= n:
+                    break
+
+    return selected
+
+
+def unwrap_trajectories(
+    phi: np.ndarray,
+    a: np.ndarray,
+    thresh: float = 0.2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Unwrap phase along time; mask where amplitude <= thresh."""
+    phi = np.asarray(phi)
+    a = np.asarray(a)
+    phi_unwrapped = np.unwrap(phi, axis=0)
+    valid = a > thresh
+    phi_masked = np.where(valid, phi_unwrapped, np.nan)
+    return phi_masked, valid
+
+
+def plot_trajectories(
+    a: np.ndarray,
+    phi: np.ndarray,
+    indices: list[int],
+    peaks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    output_path: Path,
+) -> None:
+    """Figure: amplitude / unwrapped phase rows."""
+    a = np.asarray(a)
+    phi = np.asarray(phi)
+    T = a.shape[0]
+    frames = np.arange(T)
+    angles = None
+    valid = None
+    if peaks is not None:
+        _, angles, _, _, valid = peaks
+
+    n = len(indices)
+    if n == 0:
+        return
+
+    colors = plt.cm.tab10(np.linspace(0, 1, max(n, 1)))
+
+    fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+    ax_amp, ax_phase = axes
+
+    for idx, i in enumerate(indices):
+        color = colors[idx % len(colors)]
+        label = f"{i}"
+        if valid is not None and valid[i] and angles is not None and np.isfinite(angles[i]):
+            label += f" (θ={angles[i]:.2f})"
+
+        ax_amp.plot(frames, a[:, i], color=color, label=label, linewidth=1.5)
+        ax_phase.plot(
+            frames, phi[:, i], color=color, label=label, linewidth=1.5
+        )
+
+    ax_amp.set_ylabel("Amplitude")
+    ax_amp.set_title("First-layer amplitude trajectories")
+    ax_amp.grid(True, alpha=0.3)
+    ax_amp.legend(fontsize=8, ncol=2, loc="best")
+
+    ax_phase.set_ylabel("Unwrapped phase (rad)")
+    ax_phase.set_title("Unwrapped phase trajectories")
+    ax_phase.grid(True, alpha=0.3)
+    ax_phase.legend(fontsize=8, ncol=2, loc="best")
+
+    ax_phase.set_xlabel("Frame index")
+
+    fig.tight_layout()
+    save_figure(fig, output_path)
+
+
+# ---------------------------------------------------------------------------
+# Motion activations
+# ---------------------------------------------------------------------------
+
+
+def infer_motion_activations(
+    layer1: Layer1,
+    motion_model: MotionModel,
+    a: np.ndarray,
+    phi: np.ndarray,
+    device: torch.device,
+) -> np.ndarray:
+    """Infer second-layer motion activations ``w`` using Layer2 conventions.
+
+    Builds wrapped phase differences and activity mask from ``(a, phi)``,
+    then infers ``w`` with ``motion_model.infer_lbfgs``.
+    """
+    a_t = torch.from_numpy(a).to(device, dtype=torch.float32)
+    phi_t = torch.from_numpy(phi).to(device, dtype=torch.float32)
+
+    phi_dot = torch.cat(
+        (
+            phi_t.narrow(-2, 0, 1),
+            ops.wrap_phase(
+                phi_t.narrow(-2, 1, phi_t.size(-2) - 1)
+                - phi_t.narrow(-2, 0, phi_t.size(-2) - 1)
+            ),
+        ),
+        dim=-2,
+    )
+    base = (a_t[..., 1:, :] > config.LAYER2_MOTION_A_THRESH) & (
+        a_t[..., :-1, :] > config.LAYER2_MOTION_A_THRESH
+    )
+    zeros = a_t.new_zeros((*a_t.shape[:-2], 1, a_t.shape[-1]), dtype=torch.bool)
+    active = torch.cat((zeros, base), dim=-2).to(phi_dot.dtype)
+
+    with torch.no_grad():
+        w = motion_model.infer_lbfgs(phi_dot, active)
+    return w.detach().cpu().numpy()  # (T, L)
+
+
+def select_activation_components(w: np.ndarray, n: int) -> list[int]:
+    """Rank motion components by total activation energy."""
+    w = np.asarray(w)
+    L = w.shape[1]
+    n = int(n)
+    if n <= 0 or L == 0:
+        return []
+    n = min(n, L)
+    energy = (w ** 2).sum(axis=0)
+    order = np.argsort(-energy)
+    return [int(k) for k in order[:n]]
+
+
+def plot_motion_activations(
+    w: np.ndarray,
+    indices: list[int],
+    ground_truth_omega: float | None,
+    output_path: Path,
+) -> None:
+    """Plot each selected motion component's activation over time."""
+    w = np.asarray(w)
+    T = w.shape[0]
+    frames = np.arange(T)
+    n = len(indices)
+    if n == 0:
+        return
+
+    colors = plt.cm.tab10(np.linspace(0, 1, max(n, 1)))
+
+    fig, axis = plt.subplots(figsize=(10, 4))
+    for idx, k in enumerate(indices):
+        color = colors[idx % len(colors)]
+        axis.plot(frames, w[:, k], color=color, label=f"k={k}", linewidth=1.5)
+
+    if ground_truth_omega is not None:
+        axis.axhline(
+            ground_truth_omega,
+            color="k",
+            ls="--",
+            label=f"ground truth ω={ground_truth_omega:.3f}",
+        )
+
+    axis.set_xlabel("Frame index")
+    axis.set_ylabel("Motion activation w[k, t]")
+    axis.set_title("Second-layer motion activations over time")
+    axis.grid(True, alpha=0.3)
+    axis.legend(fontsize=8, ncol=2, loc="best")
+    fig.tight_layout()
+    save_figure(fig, output_path)
+
+
 def main() -> None:
     args = parse_args()
     if args.n_show <= 0:
@@ -1356,11 +2305,106 @@ def main() -> None:
         loga_factors = torch.from_numpy(stats["loga_factors"]).to(device)
 
     raw = None
-    try:
-        raw = load_raw_dataset(args.data_root, n_chunks=args.n_chunks)
-    except FileNotFoundError as exc:
-        print(f"Skipping raw-data analysis: {exc}")
+    rng = np.random.default_rng(args.seed)
+    if args.dataset == "natural_movies":
+        try:
+            raw = load_raw_dataset(args.data_root, n_chunks=args.n_chunks)
+        except FileNotFoundError as exc:
+            print(f"Skipping raw-data analysis: {exc}")
+    elif args.dataset == "bsd500":
+        try:
+            stills = load_bsd500_npy_dir(args.bsd500_root)
+        except FileNotFoundError as exc:
+            raise SystemExit(
+                f"BSD500 npy stills not found: {exc}. Run "
+                f"`scripts/convert_bsd500.py` to generate them first."
+            )
+        bsd500_margins = BSD500CropMargins(
+            top=config.CROP_MARGIN_TOP,
+            left=config.CROP_MARGIN_LR,
+            right=config.CROP_MARGIN_LR,
+            bottom=config.CROP_MARGIN_BOTTOM,
+        )
+        raw = sample_bsd500_clips(
+            stills,
+            1,
+            args.clip_length,
+            whitening.patch_size,
+            rng,
+            margins=bsd500_margins,
+        )[0]
+        print(
+            f"BSD500 rotating clip: shape={raw.shape} "
+            f"(one 360-degree rotation over {args.clip_length} frames)."
+        )
 
+    # ---- Figure 7 left: phase-shift components ---------------------------
+    if D_np is not None and motion_available and not args.no_motion:
+        comp_dir = args.output / "phase_shift_components"
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        components = select_motion_components(D_np, args.n_components)
+
+        vec_dir = args.output / "motion_vectors"
+        vec_dir.mkdir(parents=True, exist_ok=True)
+
+        reference_image = make_reference_pattern(
+            whitening.patch_size, seed=args.seed
+        )
+
+        directions = []
+        if args.directions in ("both", "positive"):
+            directions.append("positive")
+        if args.directions in ("both", "negative"):
+            directions.append("negative")
+
+        max_abs = float(np.abs(D_np).max())
+        if max_abs <= 0:
+            max_abs = 1.0
+        phase_shift_scale = args.phase_shift_max / max_abs
+
+        for k in components:
+            plot_phase_shift_component(
+                D_np, k, locations, peaks,
+                comp_dir / f"component_{k:03d}.png",
+            )
+            for direction in directions:
+                comp_max = float(np.abs(D_np[:, k]).max())
+                if comp_max <= 0:
+                    comp_max = 1.0
+                s_signed = args.phase_shift_max / comp_max
+                if direction == "negative":
+                    s_signed = -s_signed
+                orig_px, shifted_px = shifted_reconstruction(
+                    model,
+                    whitening,
+                    reference_image,
+                    D_np,
+                    k,
+                    s_signed,
+                    infer_iters=args.infer_iters,
+                )
+                gy, gx, dx, dy, valid, mse = estimate_displacement_field(
+                    orig_px,
+                    shifted_px,
+                    spacing=args.quiver_spacing,
+                    match_patch=args.match_patch,
+                    search_range=args.search_range,
+                )
+                plot_motion_vector_field(
+                    orig_px,
+                    shifted_px,
+                    dx,
+                    dy,
+                    valid,
+                    k,
+                    direction,
+                    vec_dir / f"component_{k:03d}_{direction}.png",
+                    gx=gx,
+                    gy=gy,
+                    quiver_scale=args.quiver_scale,
+                )
+
+    # ---- Raw-data analysis --------------------------------------
     if raw is None:
         return
 
