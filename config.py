@@ -21,7 +21,7 @@ OUTPUT_DIR = _PROJECT_ROOT / "output"
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-PATCH_SIZE = 64
+PATCH_SIZE = 32
 CLIP_LENGTH = 64 # if patch size=64 then set to 32 due to memory on GPU
 CROP_MARGIN_TOP = 15
 CROP_MARGIN_LR = 4
@@ -138,3 +138,4 @@ BSD500_DATA_ROOT = Path(os.environ.get("BSD500_DATA_ROOT", str(_PROJECT_ROOT / "
 BSD500_NPY_DIR = _PROJECT_ROOT / "bsd500-npy"
 BSD500_IMAGE_SIZE = 128          # canonical grayscale square size (matches natural movies)
 BSD500_SUPER_SAMPLE_FACTOR = 4   # subpixel supersampling factor for rotation sampler
+LAYER1_GAUSSIAN_NOISE_POOL_SIZE = 500   # pre-generated noise images when --gaussian-noise is set

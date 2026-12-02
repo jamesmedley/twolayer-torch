@@ -26,8 +26,9 @@ For each clip a single random patch origin is chosen. Every frame ``t`` of that
 clip is the full image rotated about that patch centre by
 ``t * (360 / clip_length)`` degrees in a clockwise direction, so every frame of
 a video rotates the same way and the clip completes its full 360-degree
-rotation by the last frame. Rotation uses bilinear interpolation (pure NumPy,
-no PIL at runtime); out-of-bounds reads are edge-clamped.
+rotation by the last frame. Rotation uses bicubic interpolation on GPU
+(:func:`F.grid_sample` with ``mode='bicubic'``) and bilinear interpolation on
+CPU (pure NumPy); out-of-bounds reads are edge-clamped.
 
 There is no translation and no per-frame re-sampling: the rotation step and
 total angle are constant for the whole video.
@@ -80,8 +81,8 @@ def _bilinear_sample(image: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.nd
     return wa * Ia + wb * Ib + wc * Ic + wd * Id
 
 
-def _bilinear_sample_torch(image: Tensor, sy: Tensor, sx: Tensor) -> Tensor:
-    """Bilinear-sample ``image`` (H, W) at float coords (sy, sx), edge-clamped.
+def _bicubic_sample_torch(image: Tensor, sy: Tensor, sx: Tensor) -> Tensor:
+    """Bicubic-sample ``image`` (H, W) at float coords (sy, sx), edge-clamped.
 
     Uses ``grid_sample`` with ``align_corners=True`` and ``padding_mode='border'``
     so edge behaviour matches the NumPy :func:`_bilinear_sample`.
@@ -96,7 +97,7 @@ def _bilinear_sample_torch(image: Tensor, sy: Tensor, sx: Tensor) -> Tensor:
     out = F.grid_sample(
         image.unsqueeze(0).unsqueeze(0),  # (1, 1, H, W)
         grid,
-        mode="bilinear",
+        mode="bicubic",
         padding_mode="border",
         align_corners=True,
     )
@@ -284,7 +285,7 @@ def sample_bsd500_clips(
             S_dim = supersample_factor
             src_y_flat = src_y.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
             src_x_flat = src_x.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
-            rotated = _bilinear_sample_torch(img, src_y_flat, src_x_flat)
+            rotated = _bicubic_sample_torch(img, src_y_flat, src_x_flat)
             rotated = rotated.reshape(
                 T_dim, E_dim, E_dim, S_dim, S_dim
             ).mean(dim=(-1, -2))

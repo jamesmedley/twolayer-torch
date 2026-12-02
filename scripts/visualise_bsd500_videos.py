@@ -45,7 +45,10 @@ def _even_frame_indices(clip_length: int, n_frames: int) -> np.ndarray:
     return np.linspace(0, clip_length - 1, n_frames).round().astype(int)
 
 
-def _plot_video_grid(videos: np.ndarray, out_path: Path, n_frames: int, title: str) -> None:
+def _plot_video_grid(
+    videos: np.ndarray, out_path: Path, n_frames: int, title: str,
+    vmin: float | None = None, vmax: float | None = None,
+) -> None:
     """Plot ``(n_videos, T, H, W)`` as a grid: one row per video, columns = frames."""
     n_videos = videos.shape[0]
     idx = _even_frame_indices(videos.shape[1], n_frames)
@@ -56,10 +59,14 @@ def _plot_video_grid(videos: np.ndarray, out_path: Path, n_frames: int, title: s
         squeeze=False,
     )
     fig.suptitle(title, fontsize=10)
+    if vmin is None:
+        vmin = 0.0
+    if vmax is None:
+        vmax = 1.0
     for r in range(n_videos):
         for c, t in enumerate(idx):
             ax = axes[r, c]
-            ax.imshow(videos[r, t], cmap="gray", vmin=0, vmax=1)
+            ax.imshow(videos[r, t], cmap="gray", vmin=vmin, vmax=vmax)
             ax.axis("off")
             if c == 0:
                 ax.set_ylabel(f"video {r}", rotation=0, labelpad=30, fontsize=8)
@@ -73,7 +80,10 @@ def _plot_video_grid(videos: np.ndarray, out_path: Path, n_frames: int, title: s
     print(f"Saved video grid to {out_path} ({n_videos} videos x {len(idx)} frames)")
 
 
-def _plot_video_gif(videos: np.ndarray, out_path: Path, title: str, fps: int = 10) -> None:
+def _plot_video_gif(
+    videos: np.ndarray, out_path: Path, title: str, fps: int = 10,
+    vmin: float | None = None, vmax: float | None = None,
+) -> None:
     """Save an animated GIF of ``(n_videos, T, H, W)`` videos rotating through frames.
 
     Videos are arranged in a 2D grid (rows × columns); each animation frame
@@ -90,6 +100,11 @@ def _plot_video_gif(videos: np.ndarray, out_path: Path, title: str, fps: int = 1
         squeeze=False,
     )
     fig.suptitle(title, fontsize=10)
+
+    if vmin is None:
+        vmin = 0.0
+    if vmax is None:
+        vmax = 1.0
 
     # Hide any unused subplot cells.
     for r in range(n_rows):
@@ -109,7 +124,11 @@ def _plot_video_gif(videos: np.ndarray, out_path: Path, title: str, fps: int = 1
                 if vid_idx >= n_videos:
                     continue
                 im = ax.imshow(
-                    videos[vid_idx, t], cmap="gray", vmin=0, vmax=1, animated=True
+                    videos[vid_idx, t],
+                    cmap="gray",
+                    vmin=vmin,
+                    vmax=vmax,
+                    animated=True,
                 )
                 if t == 0:
                     ax.set_title(f"video {vid_idx}", fontsize=8)
@@ -153,6 +172,33 @@ def _generate_from_npydir(
     )
 
 
+def _generate_from_noise_pool(
+    pool_size: int,
+    n_clips: int,
+    clip_length: int,
+    patch_size: int,
+    seed: int,
+    margins: BSD500CropMargins,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Generate random rotation-video clips from pure Gaussian noise images.
+
+    Draws ``pool_size`` iid N(0,1) images (BSD500_IMAGE_SIZE squared) and
+    samples rotation videos from them via ``sample_bsd500_clips``.
+    """
+    images = rng.standard_normal(
+        (pool_size, config.BSD500_IMAGE_SIZE, config.BSD500_IMAGE_SIZE)
+    ).astype(np.float32)
+    return sample_bsd500_clips(
+        images,
+        n_clips,
+        clip_length,
+        patch_size,
+        rng,
+        margins=margins,
+    )
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Visualise randomly sampled synthetic BSD500 rotation videos.",
@@ -161,7 +207,22 @@ def _parse_args() -> argparse.Namespace:
         "--source",
         type=Path,
         default=config.BSD500_NPY_DIR,
-        help="Directory of .npy stills (default).",
+        help="Directory of .npy stills (default). Ignored when --gaussian-noise is set.",
+    )
+    parser.add_argument(
+        "--gaussian-noise",
+        action="store_true",
+        default=False,
+        help="Generate pure iid Gaussian noise images instead of loading BSD500 "
+        "stills. The same rotation+mask pipeline is applied. Default off.",
+    )
+    parser.add_argument(
+        "--gaussian-noise-pool-size",
+        type=int,
+        default=config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE,
+        help="Number of noise images pre-generated for the noise pool "
+        "(BSD500 stills are not loaded when --gaussian-noise is set). "
+        f"Default {config.LAYER1_GAUSSIAN_NOISE_POOL_SIZE}.",
     )
     parser.add_argument(
         "--out",
@@ -228,7 +289,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    if not args.source.is_dir():
+    if not args.gaussian_noise and not args.source.is_dir():
         raise SystemExit(f"Source directory not found: {args.source}")
 
     rng = np.random.default_rng(args.seed)
@@ -239,27 +300,47 @@ def main() -> None:
         bottom=config.CROP_MARGIN_BOTTOM,
     )
 
-    videos = _generate_from_npydir(
-        args.source,
-        args.n_clips,
-        args.clip_length,
-        args.patch_size,
-        args.seed,
-        margins,
-        rng,
-    )
+    if args.gaussian_noise:
+        videos = _generate_from_noise_pool(
+            args.gaussian_noise_pool_size,
+            args.n_clips,
+            args.clip_length,
+            args.patch_size,
+            args.seed,
+            margins,
+            rng,
+        )
+        title = (
+            f"Gaussian noise rotation videos ({videos.shape[0]} videos x "
+            f"{videos.shape[1]} frames)"
+        )
+    else:
+        videos = _generate_from_npydir(
+            args.source,
+            args.n_clips,
+            args.clip_length,
+            args.patch_size,
+            args.seed,
+            margins,
+            rng,
+        )
+        title = (
+            f"BSD500 rotation videos ({videos.shape[0]} videos x "
+            f"{videos.shape[1]} frames)"
+        )
+
+    # Apply the mask last: outside regions become exactly 0. With vmin=0,
+    # vmax=1 this renders as black for both BSD500 and noise data.
+    vmin = 0.0
+    vmax = 1.0
     if args.mask:
         mask = make_circular_mask(args.patch_size, args.mask_radius)
         videos = videos * mask[None, None, :, :]
-    title = (
-        f"BSD500 rotation videos ({videos.shape[0]} videos x "
-        f"{videos.shape[1]} frames)"
-    )
 
-    _plot_video_grid(videos, args.out, args.frames, title)
+    _plot_video_grid(videos, args.out, args.frames, title, vmin=vmin, vmax=vmax)
 
     if args.gif_out is not None:
-        _plot_video_gif(videos, args.gif_out, title, fps=args.fps)
+        _plot_video_gif(videos, args.gif_out, title, fps=args.fps, vmin=vmin, vmax=vmax)
 
 
 if __name__ == "__main__":
