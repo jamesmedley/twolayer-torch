@@ -9,6 +9,7 @@ whitened clip ``x`` of shape ``(B, T, M)`` and coefficients ``a, phi`` of shape
     E      = 0.5 * sum(noise_weights * (x - x_hat)^2)
             + lambda_a * sum(log(1 + (a / sigma_a)^2))
             + beta_a * sum((a[t+1] - a[t])^2)           # adjacent-frame slowness
+            + beta_phi * sum_t 2 (1 - cos(phi[(t+1) % T] - 2 phi[t] + phi[(t-1) % T]))  # phase-linearity, cyclic
 
     When ``Layer1Config.all_pairs_amplitude_consistency`` is True, the
     adjacent-frame slowness term is replaced by the all-pairs amplitude
@@ -40,12 +41,14 @@ from torch import Tensor, nn
 from config import (
     LAYER1_A_THRESH,
     LAYER1_BETA_A,
+    LAYER1_BETA_PHI,
     LAYER1_EPS,
     LAYER1_INFER_INIT,
     LAYER1_INFER_ITERS,
     LAYER1_INFER_CONV_TOL,
     LAYER1_LAMBDA_A,
     LAYER1_LAMBDA_INV,
+    LAYER1_LAMBDA_SPATIAL,
     LAYER1_NATURAL_GRADIENT,
     LAYER1_N_FEATURES,
     LAYER1_RESET_PHASE_ON_NEGATIVE_A,
@@ -68,8 +71,12 @@ class Layer1Config:
     n_features: int = LAYER1_N_FEATURES  # number of basis functions in A
     lambda_a: float = LAYER1_LAMBDA_A  # sparsity term weight
     beta_a: float = LAYER1_BETA_A  # adjacent-frame slowness term weight
+    phase_linearity: bool = False  # enable the phase-linearity prior Sl_phi
+    beta_phi: float = LAYER1_BETA_PHI  # phase-linearity term weight
     lambda_inv: float = LAYER1_LAMBDA_INV  # all-pairs amplitude consistency weight
     all_pairs_amplitude_consistency: bool = False  # replace slowness with variance penalty
+    spatial_amplitude_consistency: bool = False  # pixel-overlap-weighted spatial consistency
+    lambda_spatial: float = LAYER1_LAMBDA_SPATIAL  # spatial amplitude consistency weight
     sigma_sp_a: float = LAYER1_SIGMA_SP_A  # cauchy sparsity scale
     a_thresh: float = LAYER1_A_THRESH  # amplitude threshold for log-amplitude
 
@@ -97,10 +104,11 @@ class Layer1Terms:
     e_recon: Tensor              # scalar
     e_sparse: Tensor             # scalar
     e_slow: Tensor               # scalar
+    e_phase: Tensor              # scalar (phase-linearity prior, zero when disabled)
 
     @property
     def energy(self) -> Tensor:
-        return self.e_recon + self.e_sparse + self.e_slow
+        return self.e_recon + self.e_sparse + self.e_slow + self.e_phase
 
 
 def _as_batched(t: Tensor, name: str) -> tuple[Tensor, bool]:
@@ -218,6 +226,56 @@ class Layer1(nn.Module):
 
         self.w_mask: Tensor | None = w_mask
         self.mask_sum: float = float(mask_sum)
+
+        if self.config.spatial_amplitude_consistency and self.config.all_pairs_amplitude_consistency:
+            raise ValueError(
+                "spatial_amplitude_consistency is mutually exclusive with "
+                "all_pairs_amplitude_consistency; "
+                "set only one amplitude regularisation mode."
+            )
+        self.temporal_mask: Tensor | None = None
+        self.register_buffer(
+            "spatial_laplacian",
+            torch.empty(0),
+        )
+        self.register_buffer(
+            "spatial_normalisation",
+            torch.tensor(1.0),
+        )
+
+    def set_temporal_mask(self, mask: Tensor | None) -> None:
+        """Set the adjacent-frame transition mask (sliding-window videos).
+
+        ``mask`` is a boolean ``(T - 1,)`` tensor; ``False`` entries mark
+        raster-scan discontinuities that must not be penalised. ``None``
+        restores the unmasked adjacent-frame behaviour.
+        """
+        if mask is None:
+            self.temporal_mask = None
+            return
+        self.temporal_mask = mask.to(
+            device=self.A_real.device, dtype=torch.bool
+        )
+
+    def set_spatial_laplacian(
+        self, laplacian: Tensor | object, normalisation: float | Tensor
+    ) -> None:
+        """Set the overlap-weighted spatial Laplacian and its normalisation.
+
+        Both are geometry-only and identical for every sliding-window video, so
+        they are computed once and registered as persistent buffers that follow
+        the model's device and dtype.
+        """
+        lap = torch.as_tensor(laplacian, dtype=self.A_real.dtype)
+        self.register_buffer("spatial_laplacian", lap.to(device=self.A_real.device))
+        norm = (
+            torch.as_tensor(normalisation, dtype=self.A_real.dtype)
+            if not isinstance(normalisation, torch.Tensor)
+            else normalisation.to(dtype=self.A_real.dtype)
+        )
+        self.register_buffer(
+            "spatial_normalisation", norm.to(device=self.A_real.device)
+        )
 
     # ------------------------------------------------------------------
     # Basis access
@@ -352,11 +410,33 @@ class Layer1(nn.Module):
                 self.config.lambda_inv
                 * ops.amplitude_consistency_penalty(a).sum()
             )
-        else:
+        elif self.config.spatial_amplitude_consistency:
             e_slow = (
-                self.config.beta_a
-                * ops.slowness_penalty(a).sum()
+                self.config.lambda_spatial
+                / self.spatial_normalisation
+                * ops.spatial_amplitude_consistency_penalty(
+                    a, self.spatial_laplacian
+                )
             )
+        else:
+            if self.temporal_mask is not None:
+                e_slow = (
+                    self.config.beta_a
+                    * ops.slowness_penalty_masked(a, self.temporal_mask).sum()
+                )
+            else:
+                e_slow = (
+                    self.config.beta_a
+                    * ops.slowness_penalty(a).sum()
+                )
+
+        if self.config.phase_linearity:
+            e_phase = (
+                self.config.beta_phi
+                * ops.sl_phi_penalty(phi).sum()
+            )
+        else:
+            e_phase = phi.new_zeros(())
 
         return Layer1Terms(
             reconstruction=reconstruction,
@@ -367,6 +447,7 @@ class Layer1(nn.Module):
             e_recon=e_recon,
             e_sparse=e_sparse,
             e_slow=e_slow,
+            e_phase=e_phase,
         )
 
     def terms(self, x: Tensor, a: Tensor, phi: Tensor) -> Layer1Terms:
@@ -400,13 +481,28 @@ class Layer1(nn.Module):
         )
         if self.config.all_pairs_amplitude_consistency:
             grad_a = grad_a + self.config.lambda_inv * ops.amplitude_consistency_penalty_grad(a)
+        elif self.config.spatial_amplitude_consistency:
+            grad_a = grad_a + (
+                self.config.lambda_spatial
+                / self.spatial_normalisation
+            ) * ops.spatial_amplitude_consistency_penalty_grad(
+                a, self.spatial_laplacian
+            )
         else:
-            grad_a = grad_a + self.config.beta_a * ops.slowness_penalty_grad(a)
+            if self.temporal_mask is not None:
+                grad_a = grad_a + self.config.beta_a * ops.slowness_penalty_masked_grad(
+                    a, self.temporal_mask
+                )
+            else:
+                grad_a = grad_a + self.config.beta_a * ops.slowness_penalty_grad(a)
 
         if natural_gradient:
             grad_phi = -b.imag
         else:
             grad_phi = -a * b.imag
+
+        if self.config.phase_linearity:
+            grad_phi = grad_phi + self.config.beta_phi * ops.sl_phi_penalty_grad(phi)
 
         return grad_a, grad_phi, terms
 

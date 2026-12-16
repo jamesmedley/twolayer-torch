@@ -33,8 +33,12 @@ from data import (
     learn_whitening,
     load_bsd500_npy_dir,
     load_raw_dataset,
+    raster_discontinuity_mask,
+    SlidingWindowStream,
+    get_window_positions,
 )
 from models.layer1 import Layer1, Layer1Config
+from models.ops import build_overlap_laplacian
 
 
 def _parse_args() -> argparse.Namespace:
@@ -156,6 +160,52 @@ def _parse_args() -> argparse.Namespace:
         help="Weight for the all-pairs amplitude consistency penalty. Only "
         "applies when --all-pairs-amplitude-consistency is set "
         f"(default {config.LAYER1_LAMBDA_INV}).",
+    )
+    parser.add_argument(
+        "--sliding-window",
+        action="store_true",
+        default=False,
+        help="Train on BSD500-derived sliding-window videos (static 64x64 "
+        "source patch, 32x32 window, stride 1, raster-scan order, 1089 "
+        "frames/video) instead of rotating videos. Requires --patch-size 32. "
+        "Incompatible with --gaussian-noise and --circular-mask. Default off.",
+    )
+    parser.add_argument(
+        "--spatial-amplitude-consistency",
+        action="store_true",
+        default=False,
+        help="Use the pixel-overlap-weighted spatial amplitude consistency "
+        "penalty instead of the adjacent-frame slowness penalty. Couples the "
+        "amplitudes of two sliding windows in proportion to their shared pixel "
+        "fraction (spatial, symmetric; no temporal/raster dependence). Requires "
+        "--sliding-window. Mutually exclusive with "
+        "--all-pairs-amplitude-consistency and --local-amplitude-consistency. "
+        "Default off: existing slowness behaviour is unchanged.",
+    )
+    parser.add_argument(
+        "--lambda-spatial",
+        type=float,
+        default=config.LAYER1_LAMBDA_SPATIAL,
+        help="Weight for the pixel-overlap-weighted spatial amplitude "
+        "consistency penalty. Only applies when "
+        "--spatial-amplitude-consistency is set "
+        f"(default {config.LAYER1_LAMBDA_SPATIAL}).",
+    )
+    parser.add_argument(
+        "--phase-linearity",
+        action="store_true",
+        default=False,
+        help="Enable the phase-linearity prior Sl_phi on the Layer 1 "
+        "coefficients, weighted by --beta-phi. Default off: existing "
+        "behaviour is unchanged.",
+    )
+    parser.add_argument(
+        "--beta-phi",
+        type=float,
+        default=config.LAYER1_BETA_PHI,
+        help="Weight beta_phi for the phase-linearity prior. Only applies "
+        "when --phase-linearity is set "
+        f"(default {config.LAYER1_BETA_PHI}).",
     )
     parser.add_argument(
         "--circular-mask",
@@ -305,6 +355,24 @@ def main() -> None:
     if args.init_a is not None and args.resume is not None:
         raise SystemExit("Use only one of --init-a and --resume.")
 
+    # Sliding-window mode constraints.
+    if args.sliding_window and args.patch_size != config.LAYER1_SLIDING_WINDOW:
+        raise SystemExit(
+            f"--sliding-window requires --patch-size {config.LAYER1_SLIDING_WINDOW}."
+        )
+    if args.sliding_window and args.gaussian_noise:
+        raise SystemExit("--sliding-window is incompatible with --gaussian-noise.")
+    if args.sliding_window and args.circular_mask:
+        raise SystemExit("--sliding-window is incompatible with --circular-mask.")
+    if args.spatial_amplitude_consistency and not args.sliding_window:
+        raise SystemExit("--spatial-amplitude-consistency requires --sliding-window.")
+    if args.spatial_amplitude_consistency and args.all_pairs_amplitude_consistency:
+        raise SystemExit(
+        "--spatial-amplitude-consistency is mutually exclusive with "
+        "--all-pairs-amplitude-consistency; "
+        "set only one amplitude regularisation mode."
+        )
+
     torch.manual_seed(args.seed)
     data_rng = np.random.default_rng(args.seed)
     device = _resolve_device(args.device)
@@ -392,18 +460,31 @@ def main() -> None:
             # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
             b_mask = (W * m_t[None, :]) @ D
 
-        stream = BSD500ClipStream(
-            images,
-            whitening,
-            clip_length=args.clip_length,
-            patch_size=args.patch_size,
-            batch_size=args.batch_size,
-            margins=margins,
-            seed=args.seed,
-            image_size=config.BSD500_IMAGE_SIZE,
-            enlarged_patch_size=enlarged_patch_size,
-            mask=mask_np,
-        )
+        if args.sliding_window:
+            stream = SlidingWindowStream(
+                images,
+                whitening,
+                source_patch_size=config.LAYER1_SLIDING_SOURCE_PATCH,
+                window_size=config.LAYER1_SLIDING_WINDOW,
+                stride=config.LAYER1_SLIDING_STRIDE,
+                batch_size=args.batch_size,
+                margins=margins,
+                seed=args.seed,
+                image_size=config.BSD500_IMAGE_SIZE,
+            )
+        else:
+            stream = BSD500ClipStream(
+                images,
+                whitening,
+                clip_length=args.clip_length,
+                patch_size=args.patch_size,
+                batch_size=args.batch_size,
+                margins=margins,
+                seed=args.seed,
+                image_size=config.BSD500_IMAGE_SIZE,
+                enlarged_patch_size=enlarged_patch_size,
+                mask=mask_np,
+            )
     elif has_chunks:
         # Natural-movies chunks: pre-baked video, rotation already baked in.
         print(f"Detected natural-movie chunks in {chunk_dir}.")
@@ -445,6 +526,10 @@ def main() -> None:
     layer_config = Layer1Config(
         all_pairs_amplitude_consistency=args.all_pairs_amplitude_consistency,
         lambda_inv=args.lambda_inv,
+        spatial_amplitude_consistency=args.spatial_amplitude_consistency,
+        lambda_spatial=args.lambda_spatial,
+        phase_linearity=args.phase_linearity,
+        beta_phi=args.beta_phi,
     )
     model = Layer1(
         n_input_dims=whitening.M,
@@ -455,6 +540,39 @@ def main() -> None:
         w_mask=w_mask,
         mask_sum=mask_sum,
     ).to(device)
+
+    # Sliding-window adjacent-frame slowness: mask the 32 raster-scan
+    # discontinuities per 1089-frame video so they are not penalised.
+    if (
+        args.sliding_window
+        and not args.all_pairs_amplitude_consistency
+    ):
+        discontinuity_mask = raster_discontinuity_mask(
+            config.LAYER1_SLIDING_FRAMES,
+            scanline=config.LAYER1_SLIDING_SCANLINE,
+        )
+        model.set_temporal_mask(
+            torch.from_numpy(discontinuity_mask).to(
+                device=device, dtype=torch.bool
+            )
+        )
+
+    # Sliding-window spatial amplitude consistency: build the pixel-overlap
+    # Laplacian from the 33x33 window geometry once and register it on the model.
+    if args.spatial_amplitude_consistency:
+        positions = get_window_positions(
+            source_patch_size=config.LAYER1_SLIDING_SOURCE_PATCH,
+            window_size=config.LAYER1_SLIDING_WINDOW,
+            stride=config.LAYER1_SLIDING_STRIDE,
+        )
+        laplacian, normalisation = build_overlap_laplacian(
+            positions,
+            window_size=config.LAYER1_SLIDING_WINDOW,
+        )
+        model.set_spatial_laplacian(
+            torch.from_numpy(laplacian).to(device=device, dtype=torch.float32),
+            normalisation,
+        )
 
     eta = float(args.eta)
     start_epoch = 0
@@ -527,8 +645,24 @@ def main() -> None:
             f"Amplitude consistency mode: all-pairs variance penalty, "
             f"lambda_inv={args.lambda_inv}."
         )
+    elif args.spatial_amplitude_consistency:
+        print(
+            f"Amplitude consistency mode: pixel-overlap-weighted spatial, "
+            f"lambda_spatial={args.lambda_spatial}."
+        )
+    elif args.sliding_window:
+        print(
+            f"Amplitude slowness mode: adjacent-frame penalty on sliding "
+            f"videos (raster-scan discontinuities masked), "
+            f"beta_a={config.LAYER1_BETA_A}."
+        )
     else:
         print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
+
+    if args.phase_linearity:
+        print(
+            f"Phase-linearity prior: enabled, beta_phi={args.beta_phi}."
+        )
 
     if args.circular_mask:
         print(
@@ -538,12 +672,31 @@ def main() -> None:
 
     start_time = time.perf_counter()
 
+    # Per-term coefficient multipliers, used to recover raw term values for
+    # logging (energy_history keeps the coefficient-multiplied values).
+    lambda_a = layer_config.lambda_a
+    phase_enabled = layer_config.phase_linearity
+    beta_phi = layer_config.beta_phi
+    if layer_config.all_pairs_amplitude_consistency:
+        amplitude_coeff = layer_config.lambda_inv
+    elif layer_config.spatial_amplitude_consistency:
+        amplitude_coeff = (
+            layer_config.lambda_spatial / float(model.spatial_normalisation)
+        )
+    else:
+        amplitude_coeff = layer_config.beta_a
+
     for epoch_index, (phase_index, target) in enumerate(epoch_schedule):
         if epoch_index < start_epoch:
             continue
 
         epoch_start = time.perf_counter()
         epoch_energies: list[float] = []
+        epoch_recon_sum = 0.0
+        epoch_sparse_sum = 0.0
+        epoch_amplitude_sum = 0.0
+        epoch_phase_sum = 0.0
+        epoch_clip_count = 0
 
         trial = 0
         prefetcher = PrefetchStream(stream)
@@ -559,22 +712,41 @@ def main() -> None:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
 
             # Per-clip energies at the batch-start basis (before any update),
-            # for logging only. Each entry is (total, recon, sparse, slow)
-            # per clip-frame.
+            # for logging only. Each entry is
+            # (total_weighted, recon_raw, sparse_raw, amplitude_raw, phase_raw)
+            # per clip-frame. Only the total is coefficient-weighted; every
+            # component is stored raw (before term coefficients) so downstream
+            # analysis can plot unweighted term scales.
             with torch.no_grad():
                 batch_energies = []
                 for i in range(n_in_batch):
                     terms = model.terms(
                         x[i : i + 1], a[i : i + 1], phi[i : i + 1]
                     )
+                    e_recon_raw = float(terms.e_recon.item()) / T
+                    e_sparse_raw = float(terms.e_sparse.item()) / T / lambda_a
+                    e_amplitude_raw = (
+                        float(terms.e_slow.item()) / T / amplitude_coeff
+                    )
+                    e_phase_raw = (
+                        float(terms.e_phase.item()) / T / beta_phi
+                        if phase_enabled
+                        else 0.0
+                    )
                     batch_energies.append(
                         (
                             float(terms.energy.item()) / T,
-                            float(terms.e_recon.item()) / T,
-                            float(terms.e_sparse.item()) / T,
-                            float(terms.e_slow.item()) / T,
+                            e_recon_raw,
+                            e_sparse_raw,
+                            e_amplitude_raw,
+                            e_phase_raw,
                         )
                     )
+                    epoch_recon_sum += e_recon_raw
+                    epoch_sparse_sum += e_sparse_raw
+                    epoch_amplitude_sum += e_amplitude_raw
+                    epoch_phase_sum += e_phase_raw
+                    epoch_clip_count += 1
 
             # Fully batched update: one gradient summed over B*T and one basis
             # step per batch, with a single swap per batch after the gradient
@@ -616,11 +788,22 @@ def main() -> None:
                 )
 
         mean_energy = float(np.mean(epoch_energies))
+        mean_recon = epoch_recon_sum / epoch_clip_count
+        mean_sparse = epoch_sparse_sum / epoch_clip_count
+        mean_amplitude = epoch_amplitude_sum / epoch_clip_count
         epoch_elapsed = time.perf_counter() - epoch_start
+        terms_str = (
+            f"recon/clip-frame={mean_recon:.6f}, "
+            f"sparse/clip-frame={mean_sparse:.6f}, "
+            f"amplitude/clip-frame={mean_amplitude:.6f}"
+        )
+        if phase_enabled:
+            mean_phase = epoch_phase_sum / epoch_clip_count
+            terms_str += f", phase/clip-frame={mean_phase:.6f}"
         print(
             f"Epoch {epoch_index + 1}/{len(epoch_schedule)} "
             f"(phase {phase_index + 1}) finished: "
-            f"mean energy/clip-frame={mean_energy:.6f}, "
+            f"mean energy/clip-frame={mean_energy:.6f}, {terms_str}, "
             f"eta={eta:.3e}, time={epoch_elapsed:.1f}s"
         )
 

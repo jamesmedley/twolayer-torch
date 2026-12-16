@@ -1,9 +1,11 @@
 """Rotation-only synthetic video sampler for BSD500 still images.
 
-BSD500 contains still images, not video. This module synthesises a video clip
-from a single still by selecting a random patch within the image and rotating
-the whole image about the centre of that patch, one frame at a time. Each
-video rotates through a full 360 degrees in a clockwise direction; the
+BSD500 contains still images, not video. This module synthesises a rotating
+video clip from a single still by selecting a random patch within the image and
+rotating the whole image about the centre of that patch, one frame at a time.
+(Sliding-window videos live in the separate :mod:`data.sliding_window` module.)
+
+Each video rotates through a full 360 degrees in a clockwise direction; the
 per-frame step is 360 / clip_length degrees.
 
 Rotation happens at sampling time (not baked into stored chunks), so each

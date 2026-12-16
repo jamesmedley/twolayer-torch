@@ -43,9 +43,14 @@ WHITENING_PATCHES_PER_CROP = 20
 LAYER1_N_FEATURES = PATCH_SIZE**2    # overcomplete basis = patch size squared
 LAYER1_LAMBDA_A = 10.0               # Cauchy sparsity weight
 LAYER1_BETA_A = 0.5                  # adjacent-frame slowness weight (energy uses an extra 0.5)
+LAYER1_BETA_PHI = 100.0                # phase-linearity weight (gated by --phase-linearity; off by default)
 
-LAYER1_LAMBDA_INV = 50000.0          # all-pairs amplitude consistency weight
+LAYER1_LAMBDA_INV = 100000.0          # all-pairs amplitude consistency weight
 # the bigger this is the more consistent amplitudes become ... if we know form should be constant we can set this to a large value, sparsity is unaffected. 
+
+LAYER1_LAMBDA_SPATIAL = 100000.0        # pixel-overlap-weighted spatial amplitude consistency weight
+# Neutral starting weight; the overlap normalisation makes the penalty a weighted
+# average amplitude disagreement, so this scale is comparable to beta_a. Tune per objective.
 
 LAYER1_SIGMA_SP_A = 0.4              # Cauchy sparsity scale
 LAYER1_A_THRESH = math.exp(-4)       # amplitude threshold for log-amplitude
@@ -80,6 +85,20 @@ LAYER1_ETA_ANNEAL_FACTOR = 0.25
 LAYER1_LOG_EVERY = 100
 LAYER1_SAVE_EVERY = 1
 SEED = 42
+
+# ---------------------------------------------------------------------------
+# Sliding-window video generation (Layer 1 sliding mode)
+# ---------------------------------------------------------------------------
+# Static 64x64 BSD500 source patch, 32x32 window slid one pixel at a time in
+# raster-scan order. 33 positions per axis -> 1089 frames per video.
+LAYER1_SLIDING_SOURCE_PATCH = 64   # size of the static source patch (BSD500)
+LAYER1_SLIDING_WINDOW = 32         # window size (= whitening patch size)
+LAYER1_SLIDING_STRIDE = 2          # window stride in pixels
+LAYER1_SLIDING_SCANLINE = (
+    (LAYER1_SLIDING_SOURCE_PATCH - LAYER1_SLIDING_WINDOW)
+    // LAYER1_SLIDING_STRIDE + 1
+)                                   # window positions per axis
+LAYER1_SLIDING_FRAMES = LAYER1_SLIDING_SCANLINE ** 2  # frames per video
 
 # ---------------------------------------------------------------------------
 # Circular mask (BSD500 only)

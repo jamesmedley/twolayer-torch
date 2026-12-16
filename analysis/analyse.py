@@ -37,6 +37,7 @@ import config
 from data.bsd500_io import load_bsd500_npy_dir
 from data.bsd500_video import BSD500CropMargins, sample_bsd500_clips
 from data.sampling import CropMargins, sample_clips, sample_patches_from_chunk
+from data.sliding_window import sample_sliding_window_videos
 from data.transforms import Whitening
 from data.video_loading import load_raw_dataset
 from models import ops
@@ -151,6 +152,15 @@ def parse_args() -> argparse.Namespace:
         help="Directory containing BSD500 .npy stills (used when --dataset bsd500).",
     )
     parser.add_argument(
+        "--sliding-window",
+        action="store_true",
+        default=False,
+        help="Generate BSD500 sliding-window videos (static 64x64 source patch, "
+        "32x32 window, stride 1, raster order, 1089 frames/video) instead of "
+        "rotating clips. Requires --dataset bsd500 and a whitening transform "
+        "learned with patch_size=32. Default off.",
+    )
+    parser.add_argument(
         "--n-components",
         type=int,
         default=5,
@@ -169,17 +179,12 @@ def parse_args() -> argparse.Namespace:
         help="Index of the video/chunk to analyse (random via --seed if unset).",
     )
     parser.add_argument(
-        "--amplitude-distribution",
-        action="store_true",
-        help="Plot the average layer-1 amplitude distribution over a batch of "
-        "randomly sampled videos and compare it to a Laplacian.",
-    )
-    parser.add_argument(
         "--n-batch-videos",
         type=int,
-        default=16,
+        default=1,
         help="Number of randomly sampled videos in the amplitude-distribution "
-        "batch (used with --amplitude-distribution).",
+        "batch. The amplitude-distribution figure is always produced when data "
+        "is available.",
     )
     parser.add_argument(
         "--phase-shift-max",
@@ -314,7 +319,11 @@ def load_energy_history(checkpoints: Path) -> np.ndarray | None:
     Returns a 1D array of total energy (legacy `.npy` / checkpoints saved
     before component logging) or a 2D array of shape ``(n, 4)`` with columns
     ``(total, reconstruction, sparsity, slowness)`` for checkpoints saved
-    after component logging was added.
+    after component logging was added (legacy, all columns coefficient-
+    weighted), or a 2D array of shape ``(n, 5)`` with columns
+    ``(total_weighted, reconstruction_raw, sparsity_raw, amplitude_raw,
+    phase_raw)`` for checkpoints saved after the raw-component format was
+    added (phase column is zero when phase-linearity was not enabled).
     """
     path = checkpoints / "layer1_energy.npy"
     if path.is_file():
@@ -1041,9 +1050,11 @@ def plot_layer1_energy(
 
     If ``history`` is a 1D array (legacy total-energy history, or layer-2
     energy history) a single total-energy panel is drawn. If ``history`` is a
-    2D array of shape ``(n, 4)`` with columns
-    ``(total, reconstruction, sparsity, slowness)`` a 2x2 panel figure is
-    drawn showing all four components over training iterations.
+    2D array of shape ``(n, 4)`` (legacy, all coefficient-weighted) or
+    ``(n, 5)`` with columns
+    ``(total_weighted, recon_raw, sparse_raw, amplitude_raw, phase_raw)``
+    (new format), a weighted total panel is drawn plus one panel per raw
+    component; any term column that is all zeros is omitted.
     """
     history = np.asarray(history, dtype=np.float64)
     if history.size == 0:
@@ -1061,59 +1072,110 @@ def plot_layer1_energy(
 
     xs = np.arange(1, len(history) + 1)
 
-    if history.ndim == 2 and history.shape[1] >= 4:
-        cols = [
-            ("Total energy", history[:, 0], "tab:blue"),
-            ("Reconstruction", history[:, 1], "tab:orange"),
-            ("Sparsity", history[:, 2], "tab:green"),
-            ("Slowness", history[:, 3], "tab:red"),
-        ]
-        fig, axes = plt.subplots(2, 2, figsize=(10, 8))
-        axes = axes.reshape(-1)
-        for ax, (label, values, color) in zip(axes, cols):
-            smoothed, smooth_xs = _moving_average(values, window)
-            ax.plot(xs, values, color="gray", alpha=0.35, linewidth=0.8, label="raw")
-            ax.plot(
-                smooth_xs,
-                smoothed,
-                color=color,
-                linewidth=1.8,
-                label=f"smoothed (window={int(window)})",
-            )
-            ax.set_xlabel("Basis update")
-            ax.set_ylabel("Energy per clip-frame")
-            ax.set_title(label)
-            ax.grid(True, alpha=0.3)
-            ax.legend(fontsize=8, loc="best")
-        fig.suptitle("Layer-1 basis training energy components")
-        fig.tight_layout(rect=[0, 0.03, 1, 0.95])
+    # Legacy single-panel total-energy plot (layer-2 reuse / old .npy files).
+    if history.ndim == 1:
+        smoothed, smooth_xs = _moving_average(history, window)
+        fig, axis = plt.subplots(figsize=(7, 4))
+        axis.plot(
+            xs,
+            history,
+            color="gray",
+            alpha=0.35,
+            linewidth=0.8,
+            label="raw",
+        )
+        axis.plot(
+            smooth_xs,
+            smoothed,
+            color="tab:blue",
+            linewidth=1.8,
+            label=f"smoothed (window={int(window)})",
+        )
+        axis.set_xlabel("Basis update")
+        axis.set_ylabel("Energy per clip-frame")
+        axis.set_title("Layer-1 basis training")
+        axis.grid(True, alpha=0.3)
+        axis.legend(fontsize=8, loc="best")
+        fig.tight_layout()
         save_figure(fig, output_path)
         return
 
-    # Legacy single-panel total-energy plot (layer-2 reuse / old .npy files).
-    smoothed, smooth_xs = _moving_average(history[:, 0] if history.ndim == 2 else history, window)
-    fig, axis = plt.subplots(figsize=(7, 4))
-    axis.plot(
-        xs,
-        history[:, 0] if history.ndim == 2 else history,
-        color="gray",
-        alpha=0.35,
-        linewidth=0.8,
-        label="raw",
-    )
-    axis.plot(
-        smooth_xs,
-        smoothed,
-        color="tab:blue",
-        linewidth=1.8,
-        label=f"smoothed (window={int(window)})",
-    )
-    axis.set_xlabel("Basis update")
-    axis.set_ylabel("Energy per clip-frame")
-    axis.set_title("Layer-1 basis training")
-    axis.grid(True, alpha=0.3)
-    axis.legend(fontsize=8, loc="best")
-    fig.tight_layout()
+    if history.ndim != 2 or history.shape[1] not in (4, 5):
+        raise ValueError(
+            f"Unsupported energy history shape {history.shape}; "
+            "expected 1D, (n, 4) legacy, or (n, 5) layer-1 history."
+        )
+
+    weighted_total = history[:, 0]
+
+    def _panel(ax, label, values, color, weighted: bool) -> None:
+        smoothed, smooth_xs = _moving_average(values, window)
+        ax.plot(
+            xs,
+            values,
+            color="gray",
+            alpha=0.35,
+            linewidth=0.8,
+            label="raw",
+        )
+        ax.plot(
+            smooth_xs,
+            smoothed,
+            color=color,
+            linewidth=1.8,
+            label=f"smoothed (window={int(window)})",
+        )
+        ax.set_xlabel("Basis update")
+        suffix = " (weighted)" if weighted else " (raw)"
+        ax.set_ylabel(f"Energy per clip-frame{suffix}")
+        ax.set_title(label)
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="best")
+
+    # Build the list of component columns, normalized across the legacy
+    # (n, 4) and new (n, 5) formats. Omit any column that is all zeros
+    # (i.e. the term was not logged / not used in that run).
+    if history.shape[1] == 4:
+        # Legacy format: all four columns are coefficient-weighted.
+        component_cols = [
+            ("Reconstruction", history[:, 1], "tab:orange", True),
+            ("Sparsity", history[:, 2], "tab:green", True),
+            ("Slowness", history[:, 3], "tab:red", True),
+        ]
+    else:
+        # New (n, 5) format: col 0 weighted total, cols 1-4 raw components.
+        component_cols = [
+            ("Reconstruction", history[:, 1], "tab:orange", False),
+            ("Sparsity", history[:, 2], "tab:green", False),
+            ("Amplitude", history[:, 3], "tab:red", False),
+            ("Phase-linearity", history[:, 4], "tab:purple", False),
+        ]
+
+    components = [
+        (label, values, color, weighted)
+        for label, values, color, weighted in component_cols
+        if bool((values != 0).any())
+    ]
+
+    n_panels = 1 + len(components)
+
+    fig = plt.figure(figsize=(10, 3.2 * n_panels))
+    gs = fig.add_gridspec(n_panels, 1, hspace=0.45)
+
+    axes = []
+    # Total panel spans the top row.
+    ax_total = fig.add_subplot(gs[0, 0])
+    _panel(ax_total, "Total energy (weighted)", weighted_total, "tab:blue", True)
+    axes.append(ax_total)
+
+    # Component panels below (one per row).
+    for idx, (label, values, color, weighted) in enumerate(components):
+        ax = fig.add_subplot(gs[idx + 1, 0])
+        _panel(ax, label, values, color, weighted)
+        axes.append(ax)
+
+    fig.suptitle("Layer-1 basis training energy components")
+    fig.tight_layout(rect=[0, 0.03, 1, 0.95])
     save_figure(fig, output_path)
 
 
@@ -1825,19 +1887,43 @@ def sample_batch_clips(
     rng: np.random.Generator,
     margins: CropMargins,
     patch_size: int,
+    stills: np.ndarray | None = None,
 ) -> np.ndarray:
     """Sample a batch of random video clips ``(n, T, P, P)`` from ``raw``.
 
     For ``natural_movies``, clips are drawn from the 4D ``raw`` array via
-    :func:`data.sampling.sample_clips`. For ``bsd500``, ``raw`` is a single
-    rotating clip, so stills are re-loaded from ``--bsd500-root`` and clips are
-    generated at sampling time via :func:`data.bsd500_video.sample_bsd500_clips`.
+    :func:`data.sampling.sample_clips`. For ``bsd500`` without
+    ``--sliding-window``, ``raw`` is a single rotating clip, so stills are
+    re-loaded from ``--bsd500-root`` and clips are generated at sampling time
+    via :func:`data.bsd500_video.sample_bsd500_clips`. For ``bsd500`` with
+    ``--sliding-window``, sliding-window videos are generated from the stills
+    via :func:`data.sliding_window.sample_sliding_window_videos`.
     """
     n_videos = int(args.n_batch_videos)
     clip_length = int(args.clip_length)
 
+    if args.sliding_window:
+        if stills is None:
+            stills = load_bsd500_npy_dir(args.bsd500_root)
+        bsd500_margins = BSD500CropMargins(
+            top=config.CROP_MARGIN_TOP,
+            left=config.CROP_MARGIN_LR,
+            right=config.CROP_MARGIN_LR,
+            bottom=config.CROP_MARGIN_BOTTOM,
+        )
+        return sample_sliding_window_videos(
+            stills,
+            n_videos,
+            source_patch_size=config.LAYER1_SLIDING_SOURCE_PATCH,
+            window_size=patch_size,
+            stride=config.LAYER1_SLIDING_STRIDE,
+            rng=rng,
+            margins=bsd500_margins,
+        )
+
     if args.dataset == "bsd500":
-        stills = load_bsd500_npy_dir(args.bsd500_root)
+        if stills is None:
+            stills = load_bsd500_npy_dir(args.bsd500_root)
         bsd500_margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -2226,6 +2312,9 @@ def main() -> None:
     if args.search_range < 0:
         raise SystemExit("--search-range must be non-negative.")
 
+    if args.sliding_window and args.dataset != "bsd500":
+        raise SystemExit("--sliding-window requires --dataset bsd500.")
+
     checkpoints = args.checkpoints
     basis_path = checkpoints / "A.npy"
     if not basis_path.is_file():
@@ -2441,6 +2530,7 @@ def main() -> None:
 
     # ---- Dataset resolution ----------------------------------------------
     raw = None
+    stills = None
     rng = np.random.default_rng(args.seed)
     if args.dataset == "natural_movies":
         try:
@@ -2461,18 +2551,42 @@ def main() -> None:
             right=config.CROP_MARGIN_LR,
             bottom=config.CROP_MARGIN_BOTTOM,
         )
-        raw = sample_bsd500_clips(
-            stills,
-            1,
-            args.clip_length,
-            whitening.patch_size,
-            rng,
-            margins=bsd500_margins,
-        )[0]
-        print(
-            f"BSD500 rotating clip: shape={raw.shape} "
-            f"(one 360-degree rotation over {args.clip_length} frames)."
-        )
+        if args.sliding_window:
+            if whitening.patch_size != config.LAYER1_SLIDING_WINDOW:
+                raise SystemExit(
+                    f"--sliding-window requires whitening patch_size="
+                    f"{config.LAYER1_SLIDING_WINDOW}, got "
+                    f"whitening.patch_size={whitening.patch_size}."
+                )
+            raw = sample_sliding_window_videos(
+                stills,
+                1,
+                source_patch_size=config.LAYER1_SLIDING_SOURCE_PATCH,
+                window_size=config.LAYER1_SLIDING_WINDOW,
+                stride=config.LAYER1_SLIDING_STRIDE,
+                rng=rng,
+                margins=bsd500_margins,
+            )[0]
+            print(
+                f"BSD500 sliding-window clip: shape={raw.shape} "
+                f"(static {config.LAYER1_SLIDING_SOURCE_PATCH}x"
+                f"{config.LAYER1_SLIDING_SOURCE_PATCH} source patch, "
+                f"{config.LAYER1_SLIDING_WINDOW}x{config.LAYER1_SLIDING_WINDOW} "
+                f"window, raster-scan order)."
+            )
+        else:
+            raw = sample_bsd500_clips(
+                stills,
+                1,
+                args.clip_length,
+                whitening.patch_size,
+                rng,
+                margins=bsd500_margins,
+            )[0]
+            print(
+                f"BSD500 rotating clip: shape={raw.shape} "
+                f"(one 360-degree rotation over {args.clip_length} frames)."
+            )
 
     # ---- Figure 7 left: phase-shift components ---------------------------
     if D_np is not None and motion_available and not args.no_motion:
@@ -2550,41 +2664,43 @@ def main() -> None:
     )
 
     # ---- Amplitude distribution over a batch of random videos --------------
-    if args.amplitude_distribution:
-        patch_size = int(whitening.patch_size)
-        try:
-            batch_clips = sample_batch_clips(
-                raw,
-                args,
-                rng,
-                margins,
-                patch_size,
-            )
-        except FileNotFoundError as exc:
-            print(f"Skipping amplitude distribution: {exc}")
-            batch_clips = None
-        if batch_clips is not None:
-            print(
-                f"Amplitude distribution: inferring {args.n_batch_videos} random "
-                f"videos (clip_length={args.clip_length}, patch={patch_size})..."
-            )
-            a_batch = infer_batch_amplitudes(
-                model,
-                whitening,
-                batch_clips,
-                device,
-                args.infer_iters,
-            )
-            plot_amplitude_distribution(
-                a_batch,
-                args.output / "amplitude_distribution.png",
-                n_videos=args.n_batch_videos,
-                title="Average layer-1 amplitude distribution",
-            )
-            print(
-                f"Saved {args.output / 'amplitude_distribution.png'} "
-                f"({a_batch.size:,} amplitude samples)."
-            )
+    # Always produced when data is available (flag removed; the amplitude
+    # distribution is core output, not optional).
+    patch_size = int(whitening.patch_size)
+    try:
+        batch_clips = sample_batch_clips(
+            raw,
+            args,
+            rng,
+            margins,
+            patch_size,
+            stills=stills,
+        )
+    except FileNotFoundError as exc:
+        print(f"Skipping amplitude distribution: {exc}")
+        batch_clips = None
+    if batch_clips is not None:
+        print(
+            f"Amplitude distribution: inferring {args.n_batch_videos} random "
+            f"videos (clip_length={args.clip_length}, patch={patch_size})..."
+        )
+        a_batch = infer_batch_amplitudes(
+            model,
+            whitening,
+            batch_clips,
+            device,
+            args.infer_iters,
+        )
+        plot_amplitude_distribution(
+            a_batch,
+            args.output / "amplitude_distribution.png",
+            n_videos=args.n_batch_videos,
+            title="Average layer-1 amplitude distribution",
+        )
+        print(
+            f"Saved {args.output / 'amplitude_distribution.png'} "
+            f"({a_batch.size:,} amplitude samples)."
+        )
 
     is_natural_movies = args.dataset == "natural_movies"
 

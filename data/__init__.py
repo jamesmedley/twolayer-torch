@@ -19,6 +19,12 @@ from .bsd500_video import (
     make_circular_mask,
     sample_bsd500_clips,
 )
+from .sliding_window import (
+    SlidingWindowStream,
+    get_window_positions,
+    raster_discontinuity_mask,
+    sample_sliding_window_videos,
+)
 
 __all__ = [
     "PrefetchStream",
@@ -42,4 +48,9 @@ __all__ = [
     "BSD500CropMargins",
     "make_circular_mask",
     "sample_bsd500_clips",
+    # Sliding-window support (additive; existing API unchanged)
+    "sample_sliding_window_videos",
+    "raster_discontinuity_mask",
+    "get_window_positions",
+    "SlidingWindowStream",
 ]
