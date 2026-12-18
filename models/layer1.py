@@ -42,6 +42,7 @@ from config import (
     LAYER1_A_THRESH,
     LAYER1_BETA_A,
     LAYER1_BETA_PHI,
+    LAYER1_COMPLEX_WINDING,
     LAYER1_EPS,
     LAYER1_INFER_INIT,
     LAYER1_INFER_ITERS,
@@ -49,15 +50,19 @@ from config import (
     LAYER1_LAMBDA_A,
     LAYER1_LAMBDA_INV,
     LAYER1_LAMBDA_SPATIAL,
+    LAYER1_LAMBDA_WINDING,
     LAYER1_NATURAL_GRADIENT,
     LAYER1_N_FEATURES,
     LAYER1_RESET_PHASE_ON_NEGATIVE_A,
     LAYER1_SIGMA_SP_A,
+    LAYER1_SPARSE_PRIOR,
     LAYER1_STEP_A,
     LAYER1_STEP_PHI,
     LAYER1_SWAP_REAL_IMAG,
+    LAYER1_WINDING_K,
 )
 from . import ops
+from .ops import winding_energy, winding_templates
 
 
 @dataclass
@@ -78,7 +83,13 @@ class Layer1Config:
     spatial_amplitude_consistency: bool = False  # pixel-overlap-weighted spatial consistency
     lambda_spatial: float = LAYER1_LAMBDA_SPATIAL  # spatial amplitude consistency weight
     sigma_sp_a: float = LAYER1_SIGMA_SP_A  # cauchy sparsity scale
+    sparse_prior: str = LAYER1_SPARSE_PRIOR  # amplitude sparsity prior: "cauchy" or "laplace"
     a_thresh: float = LAYER1_A_THRESH  # amplitude threshold for log-amplitude
+
+    # Complex winding prior (optional; replaces E_sparse, E_slow, E_phase when enabled)
+    complex_winding: bool = LAYER1_COMPLEX_WINDING  # enable winding energy
+    lambda_winding: float = LAYER1_LAMBDA_WINDING  # weight of entire winding prior vs reconstruction
+    winding_K: tuple[int, ...] = LAYER1_WINDING_K  # candidate winding numbers (revolutions per video)
 
     n_infer_iters: int = LAYER1_INFER_ITERS  # number of inference iterations
     step_a: float = LAYER1_STEP_A  # step size of amplitude updates
@@ -90,6 +101,12 @@ class Layer1Config:
     swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  #
     eps: float = LAYER1_EPS  # epsilon for normalisation
     infer_conv_tol: float = LAYER1_INFER_CONV_TOL  # convergence exit tolerance
+
+    def __post_init__(self) -> None:
+        if self.sparse_prior not in ("cauchy", "laplace"):
+            raise ValueError(
+                f"sparse_prior must be 'cauchy' or 'laplace', got {self.sparse_prior!r}."
+            )
 
 
 @dataclass
@@ -105,10 +122,11 @@ class Layer1Terms:
     e_sparse: Tensor             # scalar
     e_slow: Tensor               # scalar
     e_phase: Tensor              # scalar (phase-linearity prior, zero when disabled)
+    e_wind: Tensor               # scalar (winding prior, zero when disabled)
 
     @property
     def energy(self) -> Tensor:
-        return self.e_recon + self.e_sparse + self.e_slow + self.e_phase
+        return self.e_recon + self.e_sparse + self.e_slow + self.e_phase + self.e_wind
 
 
 def _as_batched(t: Tensor, name: str) -> tuple[Tensor, bool]:
@@ -277,6 +295,10 @@ class Layer1(nn.Module):
             "spatial_normalisation", norm.to(device=self.A_real.device)
         )
 
+        # Winding template cache: rebuilt lazily when (T, device, dtype) changes.
+        self._winding_template_key: tuple | None = None
+        self._winding_templates_cache: tuple[Tensor, list[int]] | None = None
+
     # ------------------------------------------------------------------
     # Basis access
     # ------------------------------------------------------------------
@@ -394,49 +416,79 @@ class Layer1(nn.Module):
         correlations = self._correlate(weighted_residual)
         coefficients = torch.polar(a, phi)
 
-        if self.w_mask is not None:
-            # Reconstruction error restricted to the masked circular domain.
-            masked_residual = residual @ self.w_mask
-            weighted_residual = masked_residual * self.noise_weights
-            e_recon = 0.5 * (weighted_residual * masked_residual).sum()
-        else:
-            e_recon = 0.5 * (weighted_residual * residual).sum()
-        e_sparse = (
-            self.config.lambda_a
-            * ops.cauchy_penalty(a, self.config.sigma_sp_a).sum()
-        )
-        if self.config.all_pairs_amplitude_consistency:
-            e_slow = (
-                self.config.lambda_inv
-                * ops.amplitude_consistency_penalty(a).sum()
+        if self.config.complex_winding:
+            # Winding mode: normalised winding energy on z plus independent
+            # amplitude sparsity on a = |z|. Slowness and phase-linearity are
+            # not used in this mode.
+            V, k_values = self._winding_templates(x.shape[1])
+            wind = winding_energy(coefficients, V, k_values=k_values)
+            zero = x.new_zeros(())
+            if self.w_mask is not None:
+                masked_residual = residual @ self.w_mask
+                weighted_residual_m = masked_residual * self.noise_weights
+                e_recon = 0.5 * (weighted_residual_m * masked_residual).sum()
+            else:
+                e_recon = 0.5 * (weighted_residual * residual).sum()
+            e_sparse = (
+                self.config.lambda_a
+                * (
+                    ops.cauchy_penalty(a, self.config.sigma_sp_a)
+                    if self.config.sparse_prior == "cauchy"
+                    else ops.laplace_penalty(a, self.config.sigma_sp_a)
+                ).sum()
             )
-        elif self.config.spatial_amplitude_consistency:
-            e_slow = (
-                self.config.lambda_spatial
-                / self.spatial_normalisation
-                * ops.spatial_amplitude_consistency_penalty(
-                    a, self.spatial_laplacian
-                )
-            )
+            e_slow = zero
+            e_phase = zero
+            e_wind = self.config.lambda_winding * wind["E_wind"]
         else:
-            if self.temporal_mask is not None:
+            if self.w_mask is not None:
+                # Reconstruction error restricted to the masked circular domain.
+                masked_residual = residual @ self.w_mask
+                weighted_residual = masked_residual * self.noise_weights
+                e_recon = 0.5 * (weighted_residual * masked_residual).sum()
+            else:
+                e_recon = 0.5 * (weighted_residual * residual).sum()
+            e_sparse = (
+                self.config.lambda_a
+                * (
+                    ops.cauchy_penalty(a, self.config.sigma_sp_a)
+                    if self.config.sparse_prior == "cauchy"
+                    else ops.laplace_penalty(a, self.config.sigma_sp_a)
+                ).sum()
+            )
+            if self.config.all_pairs_amplitude_consistency:
                 e_slow = (
-                    self.config.beta_a
-                    * ops.slowness_penalty_masked(a, self.temporal_mask).sum()
+                    self.config.lambda_inv
+                    * ops.amplitude_consistency_penalty(a).sum()
+                )
+            elif self.config.spatial_amplitude_consistency:
+                e_slow = (
+                    self.config.lambda_spatial
+                    / self.spatial_normalisation
+                    * ops.spatial_amplitude_consistency_penalty(
+                        a, self.spatial_laplacian
+                    )
                 )
             else:
-                e_slow = (
-                    self.config.beta_a
-                    * ops.slowness_penalty(a).sum()
-                )
+                if self.temporal_mask is not None:
+                    e_slow = (
+                        self.config.beta_a
+                        * ops.slowness_penalty_masked(a, self.temporal_mask).sum()
+                    )
+                else:
+                    e_slow = (
+                        self.config.beta_a
+                        * ops.slowness_penalty(a).sum()
+                    )
 
-        if self.config.phase_linearity:
-            e_phase = (
-                self.config.beta_phi
-                * ops.sl_phi_penalty(phi).sum()
-            )
-        else:
-            e_phase = phi.new_zeros(())
+            if self.config.phase_linearity:
+                e_phase = (
+                    self.config.beta_phi
+                    * ops.sl_phi_penalty(phi).sum()
+                )
+            else:
+                e_phase = phi.new_zeros(())
+            e_wind = x.new_zeros(())
 
         return Layer1Terms(
             reconstruction=reconstruction,
@@ -448,7 +500,114 @@ class Layer1(nn.Module):
             e_sparse=e_sparse,
             e_slow=e_slow,
             e_phase=e_phase,
+            e_wind=e_wind,
         )
+
+    def _terms_complex(self, x: Tensor, z: Tensor) -> Layer1Terms:
+        """Evaluate reconstruction and winding energy from complex coefficients ``z`` directly.
+
+        Reconstruction is ``Re(A @ z*)`` computed as ``[Re(z), Im(z)] @ [Re(A), Im(A)]^T``,
+        identical to the legacy path. The winding prior operates on ``z`` directly.
+        """
+        x, x_unbatched = _as_batched(x, "x")
+        z, z_unbatched = _as_batched(z, "z")
+
+        self._validate_tensor(x, "x")
+        if not torch.is_complex(z):
+            raise TypeError(f"z must be complex, got {z.dtype}.")
+        if z.real.dtype != self.A_real.dtype:
+            raise TypeError(
+                f"z has dtype {z.dtype}, expected complex matching {self.A_real.dtype}."
+            )
+        if z.device != self.A_real.device:
+            raise TypeError(
+                f"z is on device {z.device}, expected {self.A_real.device}."
+            )
+
+        if x.shape[-1] != self.n_input_dims:
+            raise ValueError(
+                f"x has {x.shape[-1]} input dimensions, expected "
+                f"{self.n_input_dims}."
+            )
+        if z.shape[-1] != self.n_features:
+            raise ValueError(
+                f"z has {z.shape[-1]} features, expected {self.n_features}."
+            )
+        if x.shape[:2] != z.shape[:2]:
+            raise ValueError(
+                "x and z must agree on batch and time dimensions; got "
+                f"{tuple(x.shape[:2])} and {tuple(z.shape[:2])}."
+            )
+
+        stacked_coeffs = torch.cat((z.real, z.imag), dim=-1)
+        reconstruction = stacked_coeffs @ self._stacked_basis().transpose(0, 1)
+
+        residual = x - reconstruction
+        weighted_residual = residual * self.noise_weights
+
+        if self.w_mask is not None:
+            masked_residual = residual @ self.w_mask
+            weighted_residual = masked_residual * self.noise_weights
+            e_recon = 0.5 * (weighted_residual * masked_residual).sum()
+        else:
+            e_recon = 0.5 * (weighted_residual * residual).sum()
+
+        if self.config.complex_winding:
+            # Winding mode: normalised winding energy on z plus independent
+            # amplitude sparsity on a = |z|.
+            V, k_values = self._winding_templates(x.shape[1])
+            wind = winding_energy(z, V, k_values=k_values)
+            e_wind = self.config.lambda_winding * wind["E_wind"]
+            e_sparse = (
+                self.config.lambda_a
+                * (
+                    ops.cauchy_penalty(z.abs(), self.config.sigma_sp_a)
+                    if self.config.sparse_prior == "cauchy"
+                    else ops.laplace_penalty(z.abs(), self.config.sigma_sp_a)
+                ).sum()
+            )
+            zero = x.new_zeros(())
+            e_slow = zero
+            e_phase = zero
+        else:
+            e_wind = x.new_zeros(())
+            e_sparse = x.new_zeros(())
+            e_slow = x.new_zeros(())
+            e_phase = x.new_zeros(())
+
+        coefficients = z
+        return Layer1Terms(
+            reconstruction=reconstruction,
+            residual=residual,
+            weighted_residual=weighted_residual,
+            correlations=self._correlate(weighted_residual),
+            coefficients=coefficients,
+            e_recon=e_recon,
+            e_sparse=e_sparse,
+            e_slow=e_slow,
+            e_phase=e_phase,
+            e_wind=e_wind,
+        )
+
+    def _winding_templates(self, T: int) -> tuple[Tensor, list[int]]:
+        """Retrieve or build cached winding templates for sequence length ``T``.
+
+        Returns ``(V, k_values)`` where ``V`` are the non-aliased templates and
+        ``k_values`` is the matching list of actual winding numbers. Both are
+        cached on the module keyed by ``(T, device, dtype)`` and rebuilt
+        lazily when any of those change.
+        """
+        key = (T, self.A_real.device, self.A_real.dtype)
+        if getattr(self, "_winding_template_key", None) != key:
+            self._winding_template_key = key
+            V, k_values = winding_templates(
+                T,
+                self.config.winding_K,
+                dtype=self.A_real.dtype,
+                device=self.A_real.device,
+            )
+            self._winding_templates_cache = (V, k_values)
+        return self._winding_templates_cache
 
     def terms(self, x: Tensor, a: Tensor, phi: Tensor) -> Layer1Terms:
         """Evaluate reconstruction, correlations and energy components."""
@@ -458,6 +617,31 @@ class Layer1(nn.Module):
     def energy(self, x: Tensor, a: Tensor, phi: Tensor) -> Tensor:
         """Total layer-1 energy, summed over batch, time and features."""
         return self.terms(x, a, phi).energy
+
+    def energy_complex(self, x: Tensor, z: Tensor) -> Tensor:
+        """Total layer-1 energy from complex coefficients ``z`` directly.
+
+        When ``complex_winding`` is enabled this is
+        ``E_recon + lambda_winding * E_wind + lambda_a * E_sparse(|z|)``;
+        otherwise it is ``E_recon + lambda_a * E_sparse(|z|)``.
+        """
+        return self._terms_complex(x, z).energy
+
+    def basis_gradient_from_z(self, x: Tensor, z: Tensor) -> Tensor:
+        """Analytic gradient ``dE/dA`` with shape ``(M, N)``, complex, from ``z`` directly.
+
+        Computes ``dE_recon/dA = -(weighted_residual^T @ z)`` using the complex
+        coefficients ``z`` without converting through amplitude and phase. The
+        winding prior contributes nothing to ``dE/dA``.
+        """
+        terms = self._terms_complex(x, z)
+
+        residual = terms.weighted_residual.reshape(-1, self.n_input_dims)
+        coefficients = terms.coefficients.reshape(-1, self.n_features)
+
+        grad_real = -(residual.transpose(0, 1) @ coefficients.real)
+        grad_imag = -(residual.transpose(0, 1) @ coefficients.imag)
+        return torch.complex(grad_real, grad_imag)
 
     def _coefficient_gradients_canonical(
         self,
@@ -477,7 +661,11 @@ class Layer1(nn.Module):
         grad_a = (
             -b.real
             + self.config.lambda_a
-            * ops.cauchy_penalty_grad(a, self.config.sigma_sp_a)
+            * (
+                ops.cauchy_penalty_grad(a, self.config.sigma_sp_a)
+                if self.config.sparse_prior == "cauchy"
+                else ops.laplace_penalty_grad(a, self.config.sigma_sp_a)
+            )
         )
         if self.config.all_pairs_amplitude_consistency:
             grad_a = grad_a + self.config.lambda_inv * ops.amplitude_consistency_penalty_grad(a)
@@ -723,6 +911,104 @@ class Layer1(nn.Module):
         if was_unbatched:
             return a[0], phi[0]
         return a, phi
+
+    def infer_lbfgs_complex(
+        self,
+        x: Tensor,
+        *,
+        n_iters: int = 100,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Infer complex coefficients ``z`` with L-BFGS.
+
+        Optimises the energy over unconstrained real and imaginary components
+        of ``z`` via autograd on :meth:`energy_complex`. Returns ``(a, phi, z)``
+        where ``a = |z|`` and ``phi = angle(z)``; the actual complex tensor
+        ``z`` is preserved so callers can use it directly without a polar
+        round-trip. Amplitudes are non-negative by construction and phases are
+        already wrapped to ``(-pi, pi]``.
+        """
+        x, was_unbatched = _as_batched(x, "x")
+        self._validate_tensor(x, "x")
+        if x.shape[-1] != self.n_input_dims:
+            raise ValueError(
+                f"x has {x.shape[-1]} input dimensions, expected "
+                f"{self.n_input_dims}."
+            )
+
+        B, T, M = x.shape
+        N = self.n_features
+
+        z_init = self._initialise_coefficients_complex(x, generator)
+        z_real_flat = z_init.real.reshape(-1).clone().detach().requires_grad_(True)
+        z_imag_flat = z_init.imag.reshape(-1).clone().detach().requires_grad_(True)
+
+        optimizer = torch.optim.LBFGS(
+            [z_real_flat, z_imag_flat],
+            max_iter=n_iters,
+            tolerance_grad=1e-7,
+            tolerance_change=1e-9,
+            line_search_fn="strong_wolfe",
+        )
+
+        def closure() -> Tensor:
+            optimizer.zero_grad()
+            z = torch.complex(
+                z_real_flat.reshape(B, T, N), z_imag_flat.reshape(B, T, N)
+            )
+            energy = self.energy_complex(x, z)
+            energy.backward()
+            return energy
+
+        optimizer.step(closure)
+
+        with torch.no_grad():
+            z = torch.complex(
+                z_real_flat.reshape(B, T, N), z_imag_flat.reshape(B, T, N)
+            )
+            a = z.abs()
+            phi = torch.angle(z)
+            phi = ops.wrap_phase(phi)
+
+        if was_unbatched:
+            return a[0], phi[0], z[0]
+        return a, phi, z
+
+    def _initialise_coefficients_complex(
+        self,
+        x: Tensor,
+        generator: torch.Generator | None,
+    ) -> Tensor:
+        """Initialise complex coefficients ``z`` of shape ``(B, T, N)``."""
+        shape = (*x.shape[:2], self.n_features)
+        init = self.config.infer_init
+
+        if init == "correlation":
+            correlations = self._correlate(x)
+            return 0.2 * torch.polar(correlations.abs(), torch.angle(correlations))
+
+        if init == "random":
+            real = _randn(
+                shape,
+                generator=generator,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            imag = _randn(
+                shape,
+                generator=generator,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            return 0.2 * torch.complex(real, imag)
+
+        if init == "zeros":
+            return x.new_zeros(shape)
+
+        raise ValueError(
+            "init must be one of 'correlation', 'random' or 'zeros', "
+            f"got {init!r}."
+        )
 
     def forward(self, x: Tensor, **infer_kwargs) -> tuple[Tensor, Tensor]:
         """Run layer-1 inference; ``forward`` is an alias for :meth:`infer`."""

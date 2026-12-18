@@ -39,6 +39,7 @@ from data import (
 )
 from models.layer1 import Layer1, Layer1Config
 from models.form_model import FormConfig, FormModel
+from models import ops
 
 
 def _parse_args() -> argparse.Namespace:
@@ -690,15 +691,27 @@ def main() -> None:
 
             # Per-clip energies at the batch-start basis, for logging only.
             with torch.no_grad():
-                batch_energies = [
-                    float(
-                        form_model.energy(
-                            loga[i : i + 1], v[i : i + 1]
-                        ).item()
-                    )
+                terms = form_model.terms(loga, v)
+                e_data_per_clip = (
+                    0.5
+                    / form_model.config.sigma_a2
+                    * (terms.residual * terms.residual).sum(dim=(1, 2))
                     / T
-                    for i in range(n_in_batch)
-                ]
+                )
+                e_sparse_per_clip = (
+                    form_model.config.lambda_v
+                    * ops.laplace_penalty(v).sum(dim=(1, 2))
+                    / T
+                )
+                e_slow_per_clip = (
+                    form_model.config.beta_v
+                    * ops.slowness_penalty(v).sum(dim=(1, 2))
+                    / T
+                )
+                e_total_per_clip = (
+                    e_data_per_clip + e_sparse_per_clip + e_slow_per_clip
+                )
+                batch_energies = e_total_per_clip.tolist()
 
             # Fully batched update: one gradient summed over B*T and one basis
             # step per batch.

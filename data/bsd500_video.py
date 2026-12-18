@@ -83,6 +83,31 @@ def _bilinear_sample(image: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.nd
     return wa * Ia + wb * Ib + wc * Ic + wd * Id
 
 
+def _bilinear_sample_batch(
+    images: np.ndarray, sy: np.ndarray, sx: np.ndarray
+) -> np.ndarray:
+    """Batched bilinear-sample ``images`` (B, H, W) at coords (B, T, P, P)."""
+    b, h, w = images.shape
+    sy = np.clip(sy, 0.0, h - 1)
+    sx = np.clip(sx, 0.0, w - 1)
+    y0 = np.floor(sy).astype(np.int64)
+    x0 = np.floor(sx).astype(np.int64)
+    y1 = np.minimum(y0 + 1, h - 1)
+    x1 = np.minimum(x0 + 1, w - 1)
+    wy = sy - y0
+    wx = sx - x0
+    batch_idx = np.arange(b)[:, None, None, None]
+    Ia = images[batch_idx, y0, x0]
+    Ib = images[batch_idx, y0, x1]
+    Ic = images[batch_idx, y1, x0]
+    Id = images[batch_idx, y1, x1]
+    wa = (1 - wy) * (1 - wx)
+    wb = (1 - wy) * wx
+    wc = wy * (1 - wx)
+    wd = wy * wx
+    return wa * Ia + wb * Ib + wc * Ic + wd * Id
+
+
 def _bicubic_sample_torch(image: Tensor, sy: Tensor, sx: Tensor) -> Tensor:
     """Bicubic-sample ``image`` (H, W) at float coords (sy, sx), edge-clamped.
 
@@ -322,29 +347,35 @@ def sample_bsd500_clips(
     s_dyy = s[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
 
     eff = effective_patch_size
-    clips = np.empty((n_clips, clip_length, patch_size, patch_size), dtype=np.float32)
-    for i in range(n_clips):
-        img = images[int(img_idx[i])]
-        oy = int(y0[i])
-        ox = int(x0[i])
-        d = 1.0
-        off_y = c_dyy[i] + d * s_dxx[i]
-        off_x = c_dxx[i] - d * s_dyy[i]
-        src_y = oy + half + off_y
-        src_x = ox + half + off_x
-        T_dim = src_y.shape[0]
-        E_dim = src_y.shape[1]
-        S_dim = supersample_factor
-        src_y_flat = src_y.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
-        src_x_flat = src_x.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
-        rotated = _bilinear_sample(img, src_y_flat, src_x_flat)
-        rotated = rotated.reshape(T_dim, E_dim, E_dim, S_dim, S_dim).mean(axis=(-1, -2))
-        if eff > patch_size:
-            start = (eff - patch_size) // 2
-            rotated = rotated[
-                :, start : start + patch_size, start : start + patch_size
-            ]
-        clips[i] = rotated
+    # Batched computation across all clips
+    batch_images = images[img_idx]  # (n_clips, H, W)
+
+    d = 1.0
+    off_y = c_dyy + d * s_dxx  # (n_clips, T, E, E, S, S)
+    off_x = c_dxx - d * s_dyy  # (n_clips, T, E, E, S, S)
+    src_y = (
+        y0[:, None, None, None, None, None] + half + off_y
+    )  # (n_clips, T, E, E, S, S)
+    src_x = (
+        x0[:, None, None, None, None, None] + half + off_x
+    )  # (n_clips, T, E, E, S, S)
+
+    n_clips_b, T_dim = src_y.shape[0], src_y.shape[1]
+    E_dim = src_y.shape[2]
+    S_dim = supersample_factor
+    src_y_flat = src_y.reshape(n_clips_b, T_dim, E_dim * S_dim, E_dim * S_dim)
+    src_x_flat = src_x.reshape(n_clips_b, T_dim, E_dim * S_dim, E_dim * S_dim)
+
+    rotated = _bilinear_sample_batch(batch_images, src_y_flat, src_x_flat)
+    rotated = rotated.reshape(
+        n_clips_b, T_dim, E_dim, E_dim, S_dim, S_dim
+    ).mean(axis=(-1, -2))
+    if eff > patch_size:
+        start = (eff - patch_size) // 2
+        rotated = rotated[
+            :, :, start : start + patch_size, start : start + patch_size
+        ]
+    clips = rotated
 
     if mask is not None:
         mask = np.asarray(mask, dtype=np.float32)

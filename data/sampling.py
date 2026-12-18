@@ -140,19 +140,12 @@ def sample_clips(
         size=n_clips,
     )
 
-    clips = np.empty(
-        (n_clips, clip_length, patch_size, patch_size), dtype=raw.dtype
-    )
-    for i in range(n_clips):
-        chunk = int(chunk_idx[i])
-        top = int(y0[i])
-        left = int(x0[i])
-        clips[i] = raw[
-            chunk,
-            :clip_length,
-            top : top + patch_size,
-            left : left + patch_size,
-        ]
+    clips = raw[
+        chunk_idx[:, None, None, None],
+        np.arange(clip_length)[None, :, None, None],
+        y0[:, None, None, None] + np.arange(patch_size)[None, None, :, None],
+        x0[:, None, None, None] + np.arange(patch_size)[None, None, None, :],
+    ]
 
     if mask is not None:
         mask = np.asarray(mask, dtype=np.float32)

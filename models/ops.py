@@ -8,6 +8,7 @@ input, so the same pairs can be reused by both layer 1 and layer 2.
 
 from __future__ import annotations
 
+import math
 import numpy as np
 import torch
 from torch import Tensor
@@ -35,14 +36,25 @@ def cauchy_penalty_grad(a: Tensor, sigma: float) -> Tensor:
     return 2.0 * a / (sigma * sigma + a.square())
 
 
-def laplace_penalty(v: Tensor) -> Tensor:
-    """Elementwise Laplace sparsity penalty ``abs(v)``."""
-    return v.abs()
+def laplace_penalty(v: Tensor, sigma: float = 1.0) -> Tensor:
+    """Elementwise Laplace sparsity penalty ``abs(v) / sigma``.
+
+    ``sigma`` is the Laplace scale parameter ``b``; default ``1.0`` keeps the
+    call sites that do not pass a scale unchanged.
+    """
+    if sigma <= 0:
+        raise ValueError(f"sigma must be positive, got {sigma}")
+    return v.abs() / sigma
 
 
-def laplace_penalty_grad(v: Tensor) -> Tensor:
-    """Derivative of :func:`laplace_penalty` with respect to ``v``."""
-    return torch.sign(v)
+def laplace_penalty_grad(v: Tensor, sigma: float = 1.0) -> Tensor:
+    """Derivative of :func:`laplace_penalty` with respect to ``v``.
+
+    Returns ``sign(v) / sigma`` (subgradient convention: ``sign(0) == 0``).
+    """
+    if sigma <= 0:
+        raise ValueError(f"sigma must be positive, got {sigma}")
+    return torch.sign(v) / sigma
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +389,148 @@ def spatial_amplitude_consistency_penalty_grad(
 
 
 # ---------------------------------------------------------------------------
+# Complex winding templates and energy
+# ---------------------------------------------------------------------------
+def winding_templates(
+    T: int,
+    K: tuple[int, ...],
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[Tensor, list[int]]:
+    """Build cyclic complex winding templates.
+
+    For each candidate winding number ``k`` (complete revolutions per video over
+    ``T`` frames) the template is::
+
+        v_k[t] = exp(i * 2 * pi * k * t / T),  t = 0 .. T-1
+
+    Returns ``(V, k_values)`` where ``V`` has shape ``(len(k_values), T)`` and
+    ``k_values`` is the subset of ``K`` that is not aliased under discrete
+    sampling (candidates with ``|k| >= T/2`` are dropped). If no candidates
+    remain, ``k_values = [0]`` is used.
+    """
+    if dtype is None:
+        dtype = torch.get_default_dtype()
+    if device is None:
+        device = torch.device("cpu")
+
+    k_values = [k for k in K if abs(k) * 2 < T] if T > 0 else [0]
+    if not k_values:
+        k_values = [0]
+
+    t = torch.arange(T, dtype=dtype, device=device)
+    omega = 2.0 * math.pi * torch.tensor(k_values, dtype=dtype, device=device) / T
+    # omega[:, None] * t[None, :] -> (len(k_values), T)
+    phase = omega.unsqueeze(1) * t.unsqueeze(0)
+    V = torch.exp(1j * phase)
+    return V, k_values
+
+
+def winding_energy(
+    z: Tensor,
+    V: Tensor,
+    k_values: list[int] | None = None,
+) -> dict[str, Tensor]:
+    """Normalised projection loss for complex winding templates.
+
+    For each (batch, feature) pair the squared coefficient-trajectory norm
+    ``||z||^2`` and the squared projections ``|v_k^H z|^2`` onto every candidate
+    template are computed. The maximum squared projection is divided by
+    ``T * ||z||^2`` and subtracted from one, yielding the normalised projection
+    loss::
+
+        L[b, j] = 1 - max_k |v_k^H z[b, :, j]|^2 / (T * ||z[b, :, j]||^2)
+
+    Properties:
+    - Scale-invariant for non-zero trajectories (ratio of two quadratics).
+    - Exactly zero for a trajectory that matches any candidate template,
+      regardless of amplitude.
+    - Positive for trajectories matching no candidate template.
+    - Positive and negative winding numbers are supported; the candidate
+      chosen maximises the squared projection magnitude.
+    - Independent of coefficient magnitude: it never encourages amplitudes
+      towards zero.
+
+    Zero-valued trajectories make the normalised expression undefined and are
+    handled explicitly: an exactly zero trajectory gets loss ``0`` (an inactive
+    feature is not penalised for failing to follow a winding trajectory) with
+    zero gradient. Tiny floating-point excursions are clamped so the loss stays
+    in ``[0, 1]``. Very small but non-zero trajectories have finite but
+    potentially large gradients (inherent to the scale-invariant angular loss);
+    this threshold behaviour is documented here rather than smoothed away.
+
+    Parameters
+    ----------
+    z:
+        Complex coefficients of shape ``(B, T, N)``.
+    V:
+        Winding templates of shape ``(len(k_values), T)`` from
+        :func:`winding_templates`.
+    k_values:
+        The actual winding numbers corresponding to the columns of ``V``.
+        When provided, ``selected_k`` is returned as these actual winding
+        numbers rather than template-column indices.
+
+    Returns
+    -------
+    dict with keys:
+        ``E_wind``: scalar summed normalised winding energy (unweighted).
+        ``E_wind_per_clip``: per-clip sum over features, shape ``(B,)``.
+        ``selected_k``: selected actual winding number per (batch, feature),
+            shape ``(B, N)``. Arbitrary for exactly-zero trajectories.
+        ``loss``: per-trajectory normalised loss, shape ``(B, N)``.
+    """
+    B, T, N = z.shape
+    K = V.shape[0]
+
+    # (B, N, T) treating each (b, j) as a row over time.
+    z_t = z.transpose(1, 2)  # (B, N, T)
+    z_flat = z_t.reshape(B * N, T)  # (B*N, T)
+
+    # Squared trajectory norm per (batch, feature).
+    norm_sq = z_flat.abs().square().sum(dim=1)  # (B*N,)
+
+    # Correlations with every template: (B*N, K) = z_flat @ V^H.
+    V_H = torch.conj(V).T  # (T, K)
+    corr = z_flat @ V_H  # (B*N, K)
+    corr2 = corr.abs().square()  # (B*N, K)
+
+    # Select the candidate maximising squared projection magnitude.
+    max_corr2, selected_idx = torch.max(corr2, dim=1)  # (B*N,) each
+
+    # Normalised projection loss: 1 - max |corr|^2 / (T * ||z||^2).
+    denom = T * norm_sq  # (B*N,)
+    tiny = torch.finfo(z.real.dtype).tiny
+    denom_safe = denom.clamp(min=tiny)
+    loss = 1.0 - max_corr2 / denom_safe
+    loss = torch.clamp(loss, 0.0, 1.0)
+
+    # Exactly zero trajectories get loss 0 with zero gradient (constant branch).
+    zero_mask = norm_sq == 0.0
+    loss = torch.where(zero_mask, torch.zeros_like(loss), loss)
+
+    loss = loss.reshape(B, N)  # (B, N)
+    E_wind_total = loss.sum()
+    E_wind_per_clip = loss.sum(dim=1)  # (B,)
+
+    if k_values is not None:
+        k_values_t = torch.tensor(
+            k_values, device=selected_idx.device, dtype=selected_idx.dtype
+        )
+        selected_k = k_values_t[selected_idx.reshape(B, N)]  # (B, N)
+    else:
+        selected_k = selected_idx.reshape(B, N)
+
+    return {
+        "E_wind": E_wind_total,
+        "E_wind_per_clip": E_wind_per_clip,
+        "selected_k": selected_k,
+        "loss": loss,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Basis normalisation and initialisation
 # ---------------------------------------------------------------------------
 def normalise_complex_basis(A: Tensor, eps: float = 1e-12) -> Tensor:
@@ -505,7 +659,7 @@ def init_complex_basis(
 # ---------------------------------------------------------------------------
 def wrap_phase(phi: Tensor) -> Tensor:
     """Wrap phases to ``[-pi, pi]``."""
-    return torch.atan2(torch.sin(phi), torch.cos(phi))
+    return (phi + math.pi) % (2.0 * math.pi) - math.pi
 
 
 __all__ = [
@@ -529,4 +683,6 @@ __all__ = [
     "init_real_basis",
     "init_complex_basis",
     "wrap_phase",
+    "winding_templates",
+    "winding_energy",
 ]

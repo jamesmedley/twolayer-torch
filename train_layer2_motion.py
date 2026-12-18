@@ -39,6 +39,7 @@ from data import (
 )
 from models.layer1 import Layer1, Layer1Config
 from models.motion_model import MotionConfig, MotionModel
+from models import ops
 
 
 def _parse_args() -> argparse.Namespace:
@@ -599,17 +600,29 @@ def main() -> None:
 
             # Per-clip energies at the batch-start basis, for logging only.
             with torch.no_grad():
-                batch_energies = [
-                    float(
-                        motion_model.energy(
-                            phi_dot[i : i + 1],
-                            active[i : i + 1],
-                            w[i : i + 1],
-                        ).item()
+                terms = motion_model.terms(phi_dot, active, w)
+                e_phase_per_clip = (
+                    motion_model.config.kappa
+                    * ((1.0 - torch.cos(terms.error)) * active).sum(dim=(1, 2))
+                    / T
+                )
+                e_sparse_per_clip = (
+                    motion_model.config.lambda_w
+                    * ops.cauchy_penalty(w, motion_model.config.sigma_w).sum(
+                        dim=(1, 2)
                     )
                     / T
-                    for i in range(n_in_batch)
-                ]
+                )
+                e_slow_per_clip = (
+                    0.5
+                    * motion_model.config.beta_w
+                    * ops.slowness_penalty(w).sum(dim=(1, 2))
+                    / T
+                )
+                e_total_per_clip = (
+                    e_phase_per_clip + e_sparse_per_clip + e_slow_per_clip
+                )
+                batch_energies = e_total_per_clip.tolist()
 
             # Fully batched update: one gradient summed over B*T and one basis
             # step per batch.

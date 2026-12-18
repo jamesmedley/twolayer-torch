@@ -137,21 +137,22 @@ def sample_sliding_window_videos(
     videos = np.empty(
         (n_videos, n_frames, window_size, window_size), dtype=np.float32
     )
-    for i in range(n_videos):
-        img = images[int(img_idx[i])]
-        oy = int(y0[i])
-        ox = int(x0[i])
-        patch = img[oy : oy + source_patch_size, ox : ox + source_patch_size]
-        # sliding_window_view always extracts windows at stride 1, yielding
-        # ((source_patch_size - window_size + 1), ...) windows. Subsample by
-        # the requested stride to obtain the desired grid; this keeps both
-        # boundaries when (source_patch_size - window_size) is divisible by
-        # stride.
-        windows = np.lib.stride_tricks.sliding_window_view(
-            patch, (window_size, window_size)
-        )[::stride, ::stride]
-        frames = windows.reshape(n_frames, window_size, window_size)
-        videos[i] = frames
+    # Extract all patches at once: (B, source_patch_size, source_patch_size)
+    patches = images[
+        img_idx[:, None, None],
+        y0[:, None, None]
+        + np.arange(source_patch_size)[None, :, None],
+        x0[:, None, None]
+        + np.arange(source_patch_size)[None, None, :],
+    ]
+    # sliding_window_view on axes (1, 2): (B, P-W+1, P-W+1, W, W)
+    windows = np.lib.stride_tricks.sliding_window_view(
+        patches, (window_size, window_size), axis=(1, 2)
+    )
+    # Subsample by stride along both spatial axes: (B, scanline, scanline, W, W)
+    windows = windows[:, ::stride, ::stride]
+    # Reshape to (B, n_frames, W, W)
+    videos = windows.reshape(n_videos, n_frames, window_size, window_size)
 
     return videos
 

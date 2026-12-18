@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import math
 import time
 from pathlib import Path
 
@@ -38,7 +37,8 @@ from data import (
     get_window_positions,
 )
 from models.layer1 import Layer1, Layer1Config
-from models.ops import build_overlap_laplacian
+from models import ops
+from models.ops import build_overlap_laplacian, winding_energy
 
 
 def _parse_args() -> argparse.Namespace:
@@ -80,28 +80,22 @@ def _parse_args() -> argparse.Namespace:
         help="Torch device. 'auto' uses CUDA when available.",
     )
     parser.add_argument(
-        "--epochs",
+        "--total-iters",
         type=int,
-        default=config.LAYER1_EPOCHS,
-        help="Number of full-rate epochs.",
+        default=config.LAYER1_TOTAL_ITERS,
+        help="Total number of basis-update iterations (one batch, one update per iteration).",
     )
     parser.add_argument(
-        "--anneal-epochs",
+        "--anneal-iters",
         type=int,
-        default=config.LAYER1_ANNEAL_EPOCHS,
-        help="Number of additional epochs at the reduced step target.",
-    )
-    parser.add_argument(
-        "--trials-per-epoch",
-        type=int,
-        default=config.LAYER1_TRIALS_PER_EPOCH,
-        help="Clips sampled and basis updates per epoch.",
+        default=config.LAYER1_ANNEAL_ITERS,
+        help="Number of additional iterations at the reduced step target.",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
         default=config.LAYER1_BATCH_SIZE,
-        help="Clips per batched inference call; one basis update per batch.",
+        help="Clips per basis update; one basis update per batch.",
     )
     parser.add_argument(
         "--infer-iters",
@@ -208,6 +202,46 @@ def _parse_args() -> argparse.Namespace:
         f"(default {config.LAYER1_BETA_PHI}).",
     )
     parser.add_argument(
+        "--complex-winding",
+        action="store_true",
+        default=False,
+        help="Enable the complex winding energy (normalised projection loss) "
+        "operating directly on complex coefficients. Runs independently of the "
+        "amplitude-sparsity penalty, which is controlled by --lambda-a and "
+        "--sparse-prior. Mutually exclusive with --phase-linearity, "
+        "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+        "and --sliding-window. Compatible with --circular-mask. Default off.",
+    )
+    parser.add_argument(
+        "--lambda-winding",
+        type=float,
+        default=config.LAYER1_LAMBDA_WINDING,
+        help="Weight lambda_winding for the normalised winding prior relative "
+        "to reconstruction. Independent of the amplitude-sparsity weight "
+        "--lambda-a. Only applies when --complex-winding is set "
+        f"(default {config.LAYER1_LAMBDA_WINDING}).",
+    )
+    parser.add_argument(
+        "--lambda-a",
+        type=float,
+        default=config.LAYER1_LAMBDA_A,
+        help="Weight lambda_a for the independent amplitude-sparsity penalty "
+        "on a = |z|, using the --sparse-prior prior and configured scale. "
+        f"Set to 0 to disable amplitude sparsity while keeping winding "
+        f"regularisation active (default {config.LAYER1_LAMBDA_A}).",
+    )
+    parser.add_argument(
+        "--sparse-prior",
+        type=str,
+        choices=("cauchy", "laplace"),
+        default=config.LAYER1_SPARSE_PRIOR,
+        help="Amplitude sparsity prior: 'cauchy' "
+        f"('log(1+(a/sigma)^2)', default {config.LAYER1_SPARSE_PRIOR}) or "
+        "'laplace' ('|a|/sigma'). Applies to the independent amplitude "
+        "sparsity penalty on a = |z|, controlled by --lambda-a. Default "
+        "preserves existing behaviour.",
+    )
+    parser.add_argument(
         "--circular-mask",
         action="store_true",
         help="Apply a circular spatial mask to training data and basis "
@@ -306,8 +340,8 @@ def _save_checkpoint(
     output_dir: Path,
     model: Layer1,
     eta: float,
-    next_epoch_index: int,
-    energy_history: list[tuple[float, float, float, float]],
+    next_iter_index: int,
+    energy_history: list[tuple[float, float, float, float, float, float]],
     data_rng: np.random.Generator,
     layer_config: Layer1Config,
     whitening,
@@ -325,7 +359,7 @@ def _save_checkpoint(
             for key, value in model.state_dict().items()
         },
         "eta": float(eta),
-        "next_epoch_index": int(next_epoch_index),
+        "next_iter_index": int(next_iter_index),
         "energy_history": list(energy_history),
         "config": dataclasses.asdict(layer_config),
         "whitening_settings": np.asarray(whitening.settings),
@@ -342,12 +376,14 @@ def _save_checkpoint(
 
 def main() -> None:
     args = _parse_args()
+    if args.total_iters <= 0:
+        raise SystemExit("--total-iters must be positive.")
+    if args.anneal_iters < 0:
+        raise SystemExit("--anneal-iters must be non-negative.")
     if args.log_every <= 0:
         raise SystemExit("--log-every must be positive.")
     if args.save_every < 0:
         raise SystemExit("--save-every must be non-negative.")
-    if args.trials_per_epoch <= 0:
-        raise SystemExit("--trials-per-epoch must be positive.")
     if args.batch_size <= 0:
         raise SystemExit("--batch-size must be positive.")
     if args.gaussian_noise_pool_size <= 0:
@@ -368,9 +404,21 @@ def main() -> None:
         raise SystemExit("--spatial-amplitude-consistency requires --sliding-window.")
     if args.spatial_amplitude_consistency and args.all_pairs_amplitude_consistency:
         raise SystemExit(
-        "--spatial-amplitude-consistency is mutually exclusive with "
-        "--all-pairs-amplitude-consistency; "
-        "set only one amplitude regularisation mode."
+            "--spatial-amplitude-consistency is mutually exclusive with "
+            "--all-pairs-amplitude-consistency; "
+            "set only one amplitude regularisation mode."
+        )
+
+    if args.complex_winding and (
+        args.phase_linearity
+        or args.all_pairs_amplitude_consistency
+        or args.spatial_amplitude_consistency
+        or args.sliding_window
+    ):
+        raise SystemExit(
+            "--complex-winding is mutually exclusive with --phase-linearity, "
+            "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+            "and --sliding-window; set only one amplitude/phase regularisation mode."
         )
 
     torch.manual_seed(args.seed)
@@ -530,6 +578,11 @@ def main() -> None:
         lambda_spatial=args.lambda_spatial,
         phase_linearity=args.phase_linearity,
         beta_phi=args.beta_phi,
+        complex_winding=args.complex_winding,
+        lambda_winding=args.lambda_winding,
+        lambda_a=args.lambda_a,
+        sparse_prior=args.sparse_prior,
+        winding_K=config.LAYER1_WINDING_K,
     )
     model = Layer1(
         n_input_dims=whitening.M,
@@ -575,8 +628,8 @@ def main() -> None:
         )
 
     eta = float(args.eta)
-    start_epoch = 0
-    energy_history: list[tuple[float, float, float, float]] = []
+    start_iter = 0
+    energy_history: list[tuple[float, float, float, float, float, float]] = []
 
     if args.init_a is not None:
         _load_basis(model, args.init_a)
@@ -603,42 +656,40 @@ def main() -> None:
             )
 
             eta = float(state.get("eta", eta))
-            start_epoch = int(state.get("next_epoch_index", 0))
+            start_iter = int(state.get("next_iter_index", 0))
             energy_history = list(state.get("energy_history", []))
             if "data_rng_state" in state:
                 data_rng.bit_generator.state = state["data_rng_state"]
             if "torch_rng_state" in state:
                 torch.set_rng_state(state["torch_rng_state"])
             print(
-                f"Resumed from {resume_path} at epoch {start_epoch} "
+                f"Resumed from {resume_path} at iteration {start_iter} "
                 f"(eta={eta:.3e})."
             )
 
-    phases = [(args.epochs, args.eta_target)]
-    if args.anneal_epochs > 0:
+    phases = [(args.total_iters, args.eta_target)]
+    if args.anneal_iters > 0:
         phases.append(
-            (args.anneal_epochs, args.eta_target * args.anneal_factor)
+            (args.anneal_iters, args.eta_target * args.anneal_factor)
         )
 
-    epoch_schedule: list[tuple[int, float]] = []
-    for phase_index, (n_epochs, target) in enumerate(phases):
-        for _ in range(max(0, n_epochs)):
-            epoch_schedule.append((phase_index, target))
+    iter_schedule: list[tuple[int, float]] = []
+    for phase_index, (n_iters, target) in enumerate(phases):
+        for _ in range(max(0, n_iters)):
+            iter_schedule.append((phase_index, target))
 
-    if not epoch_schedule:
-        raise SystemExit("No training epochs configured.")
+    if not iter_schedule:
+        raise SystemExit("No training iterations configured.")
 
-    n_updates = args.trials_per_epoch
-    n_batches = math.ceil(n_updates / args.batch_size)
-    start_epoch = min(start_epoch, len(epoch_schedule))
-    if start_epoch == len(epoch_schedule):
+    start_iter = min(start_iter, len(iter_schedule))
+    if start_iter == len(iter_schedule):
         print("Checkpoint already covers the full training schedule.")
         return
 
     print(
         f"Training M={whitening.M} inputs with {model.n_features} basis "
-        f"functions: {n_updates} updates/epoch in {n_batches} inference "
-        f"batches, {len(epoch_schedule)} epochs."
+        f"functions: {args.batch_size} clips per iteration, "
+        f"{len(iter_schedule)} iterations."
     )
     if args.all_pairs_amplitude_consistency:
         print(
@@ -656,12 +707,21 @@ def main() -> None:
             f"videos (raster-scan discontinuities masked), "
             f"beta_a={config.LAYER1_BETA_A}."
         )
+    elif args.complex_winding:
+        # Message printed below; skip the default slowness line.
+        pass
     else:
         print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
 
     if args.phase_linearity:
         print(
             f"Phase-linearity prior: enabled, beta_phi={args.beta_phi}."
+        )
+
+    if args.complex_winding:
+        print(
+            f"Complex winding prior: enabled, lambda_winding={args.lambda_winding}, "
+            f"K={config.LAYER1_WINDING_K}."
         )
 
     if args.circular_mask:
@@ -686,132 +746,345 @@ def main() -> None:
     else:
         amplitude_coeff = layer_config.beta_a
 
-    for epoch_index, (phase_index, target) in enumerate(epoch_schedule):
-        if epoch_index < start_epoch:
+    prefetcher = PrefetchStream(stream)
+    prefetcher.prefetch(args.batch_size)
+
+    # Running-window accumulators for logging (reset every log_every iters).
+    window_energies: list[float] = []
+    window_recon_sum = 0.0
+    window_sparse_sum = 0.0
+    window_amplitude_sum = 0.0
+    window_phase_sum = 0.0
+    # Per-term coefficient-gradient magnitudes w.r.t. z (raw, unweighted) and
+    # after applying their respective hyperparameters, plus basis gradient.
+    window_grad_recon_sum = 0.0
+    window_grad_sparse_sum = 0.0
+    window_grad_wind_sum = 0.0
+    window_grad_sparse_weighted_sum = 0.0
+    window_grad_wind_weighted_sum = 0.0
+    window_grad_A_sum = 0.0
+    window_grad_count = 0
+    window_clip_count = 0
+
+    # Running-window winding accumulators (reset every save_every iters).
+    window_wind_total_sum = 0.0
+    window_wind_clip_count = 0
+    window_wind_k_hist = np.zeros(len(config.LAYER1_WINDING_K), dtype=np.int64)
+
+    for iter_index, (phase_index, target) in enumerate(iter_schedule):
+        if iter_index < start_iter:
             continue
 
-        epoch_start = time.perf_counter()
-        epoch_energies: list[float] = []
-        epoch_recon_sum = 0.0
-        epoch_sparse_sum = 0.0
-        epoch_amplitude_sum = 0.0
-        epoch_phase_sum = 0.0
-        epoch_clip_count = 0
+        x = prefetcher.fetch()
+        n_in_batch = x.shape[0]
+        T = x.shape[1]
 
-        trial = 0
-        prefetcher = PrefetchStream(stream)
-        n_in_batch = min(args.batch_size, n_updates - trial)
-        prefetcher.prefetch(n_in_batch)
-        for batch_idx in range(n_batches):
-            x = prefetcher.fetch()
-            T = x.shape[1]
+        if iter_index + 1 < len(iter_schedule):
+            prefetcher.prefetch(args.batch_size)
 
-            # One batched inference for the whole batch, with the batch-start
-            # basis. Coefficients are inferred once and then reused for every
-            # clip in the batch.
+        # One batched inference for the whole batch, with the batch-start
+        # basis. Coefficients are inferred once and then reused for every
+        # clip in the batch.
+        if layer_config.complex_winding:
+            a, phi, z = model.infer_lbfgs_complex(
+                x, n_iters=args.infer_iters
+            )
+        else:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
+            z = None
 
-            # Per-clip energies at the batch-start basis (before any update),
-            # for logging only. Each entry is
-            # (total_weighted, recon_raw, sparse_raw, amplitude_raw, phase_raw)
-            # per clip-frame. Only the total is coefficient-weighted; every
-            # component is stored raw (before term coefficients) so downstream
-            # analysis can plot unweighted term scales.
-            with torch.no_grad():
-                batch_energies = []
-                for i in range(n_in_batch):
-                    terms = model.terms(
-                        x[i : i + 1], a[i : i + 1], phi[i : i + 1]
-                    )
-                    e_recon_raw = float(terms.e_recon.item()) / T
-                    e_sparse_raw = float(terms.e_sparse.item()) / T / lambda_a
-                    e_amplitude_raw = (
-                        float(terms.e_slow.item()) / T / amplitude_coeff
-                    )
-                    e_phase_raw = (
-                        float(terms.e_phase.item()) / T / beta_phi
-                        if phase_enabled
-                        else 0.0
-                    )
-                    batch_energies.append(
-                        (
-                            float(terms.energy.item()) / T,
-                            e_recon_raw,
-                            e_sparse_raw,
-                            e_amplitude_raw,
-                            e_phase_raw,
+        # Per-clip energies at the batch-start basis (before any update),
+        # for logging only. Each entry is
+        # (total_weighted, recon_raw, sparse_raw, amplitude_raw, phase_raw)
+        # per clip-frame. Only the total is coefficient-weighted; every
+        # component is stored raw (before term coefficients) so downstream
+        # analysis can plot unweighted term scales.
+        with torch.no_grad():
+            if layer_config.complex_winding:
+                terms = model._terms_complex(x, z)
+                # per-clip reconstruction energy
+                if model.w_mask is not None:
+                    masked_residual = terms.residual @ model.w_mask
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * masked_residual).sum(
+                            dim=(1, 2)
                         )
+                        / T
                     )
-                    epoch_recon_sum += e_recon_raw
-                    epoch_sparse_sum += e_sparse_raw
-                    epoch_amplitude_sum += e_amplitude_raw
-                    epoch_phase_sum += e_phase_raw
-                    epoch_clip_count += 1
-
-            # Fully batched update: one gradient summed over B*T and one basis
-            # step per batch, with a single swap per batch after the gradient
-            # is computed (no parity correction needed).
-            with torch.no_grad():
-                grad_A = model.basis_gradient(x, a, phi)
-            step_max = model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
-            if args.circular_mask:
-                model.constrain_basis_with_mask_(b_mask)
-            step_max_value = float(step_max)
-
-            if step_max_value > target:
-                eta *= 0.95
+                else:
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * terms.residual).sum(
+                            dim=(1, 2)
+                        )
+                        / T
+                    )
+                # per-clip winding energy (batched, single call), raw (unweighted)
+                V, k_values = model._winding_templates(T)
+                wind = winding_energy(z, V, k_values=k_values)
+                e_wind_raw_per_clip = wind["E_wind_per_clip"] / T
+                # per-clip independent amplitude sparsity on a = |z|, raw (unweighted)
+                if layer_config.sparse_prior == "cauchy":
+                    sparse_pen = ops.cauchy_penalty(
+                        z.abs(), layer_config.sigma_sp_a
+                    )
+                else:
+                    sparse_pen = ops.laplace_penalty(
+                        z.abs(), layer_config.sigma_sp_a
+                    )
+                e_sparse_raw_per_clip = sparse_pen.sum(dim=(1, 2)) / T
+                e_sparse_per_clip = e_sparse_raw_per_clip
+                e_amplitude_per_clip = x.new_zeros(n_in_batch)
+                e_phase_per_clip = x.new_zeros(n_in_batch)
+                e_total_per_clip = (
+                    e_recon_per_clip
+                    + layer_config.lambda_winding * e_wind_raw_per_clip
+                    + layer_config.lambda_a * e_sparse_raw_per_clip
+                )
             else:
-                eta *= 1.02
-
-            batch_mean_energy = sum(e[0] for e in batch_energies) / len(batch_energies)
-            for e in batch_energies:
-                energy_history.append(e)
-                epoch_energies.append(e[0])
-
-            trial_before = trial
-            trial += n_in_batch
-            n_in_batch = min(args.batch_size, n_updates - trial)
-            if n_in_batch > 0:
-                prefetcher.prefetch(n_in_batch)
-            if (trial_before // args.log_every) != (trial // args.log_every):
-                elapsed = time.perf_counter() - start_time
-                grad_real_mag = float(grad_A.real.abs().mean().item())
-                grad_imag_mag = float(grad_A.imag.abs().mean().item())
-                print(
-                    f"phase {phase_index + 1} "
-                    f"epoch {epoch_index + 1}/{len(epoch_schedule)} "
-                    f"trial {trial}/{n_updates}: "
-                    f"energy/clip-frame={batch_mean_energy:.6f}, "
-                    f"eta={eta:.3e}, step_max={step_max_value:.4g}, "
-                    f"|grad_re|={grad_real_mag:.4g}, |grad_im|={grad_imag_mag:.4g}, "
-                    f"elapsed={elapsed:.1f}s"
+                terms = model.terms(x, a, phi)
+                e_recon_per_clip = (
+                    0.5
+                    * (terms.weighted_residual * terms.residual).sum(
+                        dim=(1, 2)
+                    )
+                    / T
                 )
 
-        mean_energy = float(np.mean(epoch_energies))
-        mean_recon = epoch_recon_sum / epoch_clip_count
-        mean_sparse = epoch_sparse_sum / epoch_clip_count
-        mean_amplitude = epoch_amplitude_sum / epoch_clip_count
-        epoch_elapsed = time.perf_counter() - epoch_start
-        terms_str = (
-            f"recon/clip-frame={mean_recon:.6f}, "
-            f"sparse/clip-frame={mean_sparse:.6f}, "
-            f"amplitude/clip-frame={mean_amplitude:.6f}"
-        )
-        if phase_enabled:
-            mean_phase = epoch_phase_sum / epoch_clip_count
-            terms_str += f", phase/clip-frame={mean_phase:.6f}"
-        print(
-            f"Epoch {epoch_index + 1}/{len(epoch_schedule)} "
-            f"(phase {phase_index + 1}) finished: "
-            f"mean energy/clip-frame={mean_energy:.6f}, {terms_str}, "
-            f"eta={eta:.3e}, time={epoch_elapsed:.1f}s"
-        )
+                if layer_config.sparse_prior == "cauchy":
+                    sparse_pen = ops.cauchy_penalty(
+                        a, layer_config.sigma_sp_a
+                    )
+                else:
+                    sparse_pen = ops.laplace_penalty(
+                        a, layer_config.sigma_sp_a
+                    )
+                e_sparse_per_clip = sparse_pen.sum(dim=(1, 2)) / T
+
+                if layer_config.all_pairs_amplitude_consistency:
+                    e_amplitude_per_clip = (
+                        ops.amplitude_consistency_penalty(a).sum(dim=(1, 2))
+                        / T
+                    )
+                elif layer_config.spatial_amplitude_consistency:
+                    A = a.transpose(1, 2)
+                    lap_t = torch.as_tensor(
+                        model.spatial_laplacian, dtype=a.dtype, device=a.device
+                    )
+                    e_amplitude_per_clip = (
+                        (A * (A @ lap_t.t())).sum(dim=(1, 2)) / T
+                    )
+                else:
+                    if model.temporal_mask is not None:
+                        e_amplitude_per_clip = (
+                            ops.slowness_penalty_masked(
+                                a, model.temporal_mask
+                            ).sum(dim=(1, 2))
+                            / T
+                        )
+                    else:
+                        e_amplitude_per_clip = (
+                            ops.slowness_penalty(a).sum(dim=(1, 2)) / T
+                        )
+
+                if phase_enabled:
+                    e_phase_per_clip = (
+                        ops.sl_phi_penalty(phi).sum(dim=(1, 2)) / T
+                    )
+                else:
+                    e_phase_per_clip = x.new_zeros(n_in_batch)
+
+                e_total_per_clip = (
+                    e_recon_per_clip
+                    + e_sparse_per_clip
+                    + e_amplitude_per_clip
+                    + e_phase_per_clip
+                )
+
+            batch_energies = list(
+                zip(
+                    e_total_per_clip.tolist(),
+                    e_recon_per_clip.tolist(),
+                    e_sparse_per_clip.tolist(),
+                    e_amplitude_per_clip.tolist(),
+                    e_phase_per_clip.tolist(),
+                )
+            )
+            window_recon_sum += float(e_recon_per_clip.sum().item())
+            window_sparse_sum += float(e_sparse_per_clip.sum().item())
+            window_amplitude_sum += float(e_amplitude_per_clip.sum().item())
+            window_phase_sum += float(e_phase_per_clip.sum().item())
+            window_clip_count += n_in_batch
+
+        # Winding diagnostics for the full batch (computed once per batch,
+        # not per clip). Operates on the actual complex coefficients z.
+        # Normalize by n_in_batch so these are per-clip-frame, consistent
+        # with recon/clip-frame and mean energy/clip-frame.
+        if layer_config.complex_winding:
+            V, k_values = model._winding_templates(T)
+            wind = winding_energy(z, V, k_values=k_values)
+            batch_wind_total = (
+                float(wind["E_wind"].item()) / T / n_in_batch
+            )
+            selected_k = wind["selected_k"].detach().cpu().numpy().reshape(-1)
+            window_wind_total_sum += batch_wind_total * n_in_batch
+            window_wind_clip_count += n_in_batch
+            # selected_k now holds actual winding numbers (not template-column
+            # indices). Map each to its bucket in the full K list so the
+            # histogram lines up with the printed k labels.
+            k_to_index = {k: i for i, k in enumerate(config.LAYER1_WINDING_K)}
+            for k_val in selected_k:
+                window_wind_k_hist[k_to_index[int(k_val)]] += 1
+
+        # Fully batched update: one gradient summed over B*T and one basis
+        # step per batch, with a single swap per batch after the gradient
+        # is computed (no parity correction needed).
+        with torch.no_grad():
+            if layer_config.complex_winding:
+                grad_A = model.basis_gradient_from_z(x, z)
+            else:
+                grad_A = model.basis_gradient(x, a, phi)
+        step_max = model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
+        if args.circular_mask:
+            model.constrain_basis_with_mask_(b_mask)
+        step_max_value = float(step_max)
+
+        if step_max_value > target:
+            eta *= 0.95
+        else:
+            eta *= 1.02
+
+        batch_mean_energy = sum(e[0] for e in batch_energies) / len(batch_energies)
+        for e in batch_energies:
+            energy_history.append(e)
+            window_energies.append(e[0])
+
+        elapsed = time.perf_counter() - start_time
+        grad_real_mag = float(grad_A.real.abs().mean().item())
+        grad_imag_mag = float(grad_A.imag.abs().mean().item())
+        grad_A_mag = float(grad_A.abs().mean().item())
+        window_grad_A_sum += grad_A_mag * n_in_batch
+        window_grad_count += n_in_batch
+        if (iter_index + 1) % args.log_every == 0 or iter_index == len(iter_schedule) - 1:
+            mean_energy = float(np.mean(window_energies))
+            mean_recon = window_recon_sum / window_clip_count
+            mean_sparse = window_sparse_sum / window_clip_count
+            mean_amplitude = window_amplitude_sum / window_clip_count
+            terms_str = (
+                f"recon/clip-frame={mean_recon:.6f}, "
+                f"sparse/clip-frame={mean_sparse:.6f}, "
+                f"amplitude/clip-frame={mean_amplitude:.6f}"
+            )
+            if phase_enabled:
+                mean_phase = window_phase_sum / window_clip_count
+                terms_str += f", phase/clip-frame={mean_phase:.6f}"
+            if layer_config.complex_winding:
+                mean_wind_total = (
+                    window_wind_total_sum / window_wind_clip_count
+                    if window_wind_clip_count > 0
+                    else 0.0
+                )
+                terms_str += f", wind/clip-frame={mean_wind_total:.6f}"
+                k_hist_str = ", ".join(
+                    f"k={k}:{int(c)}"
+                    for k, c in zip(config.LAYER1_WINDING_K, window_wind_k_hist)
+                )
+                terms_str += f", k_hist=[{k_hist_str}]"
+
+                # --- Per-term gradient magnitude diagnostics w.r.t. z ---
+                # Computed on cloned, detached z so L-BFGS inference and the
+                # basis update are unaffected. Each term's gradient is
+                # calculated separately via autograd; raw (unweighted) and
+                # lambda-weighted magnitudes are logged.
+                lambda_winding = layer_config.lambda_winding
+                lambda_a = layer_config.lambda_a
+
+                with torch.enable_grad():
+                    # Reconstruction gradient (recon has no lambda weight).
+                    z_recon = z.detach().clone().requires_grad_(True)
+                    e_recon_only = model._terms_complex(x, z_recon).e_recon
+                    grad_recon = torch.autograd.grad(
+                        e_recon_only, z_recon
+                    )[0]
+                    grad_recon_mag = float(grad_recon.abs().mean().item())
+
+                    # Sparsity gradient on |z|, raw prior (without lambda_a).
+                    z_sparse = z.detach().clone().requires_grad_(True)
+                    if layer_config.sparse_prior == "cauchy":
+                        raw_sparse = ops.cauchy_penalty(
+                            z_sparse.abs(), layer_config.sigma_sp_a
+                        ).sum()
+                    else:
+                        raw_sparse = ops.laplace_penalty(
+                            z_sparse.abs(), layer_config.sigma_sp_a
+                        ).sum()
+                    grad_sparse_raw = torch.autograd.grad(
+                        raw_sparse, z_sparse
+                    )[0]
+                    grad_sparse_mag = float(grad_sparse_raw.abs().mean().item())
+                    grad_sparse_weighted_mag = lambda_a * grad_sparse_mag
+
+                    # Winding gradient, raw E_wind (without lambda_winding).
+                    z_wind = z.detach().clone().requires_grad_(True)
+                    V_w, k_values_w = model._winding_templates(T)
+                    wind_w = winding_energy(
+                        z_wind, V_w, k_values=k_values_w
+                    )
+                    grad_wind_raw = torch.autograd.grad(
+                        wind_w["E_wind"], z_wind
+                    )[0]
+                    grad_wind_mag = float(grad_wind_raw.abs().mean().item())
+                    grad_wind_weighted_mag = lambda_winding * grad_wind_mag
+
+                # Accumulate per-clip-frame, same convention as energy terms.
+                window_grad_recon_sum += grad_recon_mag * n_in_batch
+                window_grad_sparse_sum += grad_sparse_mag * n_in_batch
+                window_grad_wind_sum += grad_wind_mag * n_in_batch
+                window_grad_sparse_weighted_sum += (
+                    grad_sparse_weighted_mag * n_in_batch
+                )
+                window_grad_wind_weighted_sum += (
+                    grad_wind_weighted_mag * n_in_batch
+                )
+
+                terms_str += (
+                    f", |grad_z_recon|={grad_recon_mag:.4g}, "
+                    f"|grad_z_sparse|={grad_sparse_mag:.4g}, "
+                    f"|grad_z_wind|={grad_wind_mag:.4g}, "
+                    f"|grad_z_sparse_w|={grad_sparse_weighted_mag:.4g}, "
+                    f"|grad_z_wind_w|={grad_wind_weighted_mag:.4g}, "
+                    f"|grad_A|={grad_A_mag:.4g}"
+                )
+            print(
+                f"phase {phase_index + 1} "
+                f"iteration {iter_index + 1}/{len(iter_schedule)}: "
+                f"energy/clip-frame={batch_mean_energy:.6f}, "
+                f"mean energy/clip-frame={mean_energy:.6f}, {terms_str}, "
+                f"eta={eta:.3e}, step_max={step_max_value:.4g}, "
+                f"|grad_re|={grad_real_mag:.4g}, |grad_im|={grad_imag_mag:.4g}, "
+                f"elapsed={elapsed:.1f}s"
+            )
+            # Reset logging-window accumulators after printing.
+            window_energies = []
+            window_recon_sum = 0.0
+            window_sparse_sum = 0.0
+            window_amplitude_sum = 0.0
+            window_phase_sum = 0.0
+            window_grad_recon_sum = 0.0
+            window_grad_sparse_sum = 0.0
+            window_grad_wind_sum = 0.0
+            window_grad_sparse_weighted_sum = 0.0
+            window_grad_wind_weighted_sum = 0.0
+            window_grad_A_sum = 0.0
+            window_grad_count = 0
+            window_clip_count = 0
 
         should_save = (
             args.save_every > 0
             and (
-                (epoch_index + 1) % args.save_every == 0
-                or epoch_index == len(epoch_schedule) - 1
+                (iter_index + 1) % args.save_every == 0
+                or iter_index == len(iter_schedule) - 1
             )
         )
         if should_save:
@@ -819,13 +1092,36 @@ def main() -> None:
                 args.output_dir,
                 model,
                 eta,
-                next_epoch_index=epoch_index + 1,
+                next_iter_index=iter_index + 1,
                 energy_history=energy_history,
                 data_rng=data_rng,
                 layer_config=layer_config,
                 whitening=whitening,
             )
             print(f"Saved basis to {args.output_dir / 'A.npy'}")
+
+            if layer_config.complex_winding:
+                winding_state = {
+                    "iteration": iter_index + 1,
+                    "wind_total_sum": float(window_wind_total_sum),
+                    "wind_clip_count": int(window_wind_clip_count),
+                    "k_hist": window_wind_k_hist,
+                    "k_values": list(config.LAYER1_WINDING_K),
+                }
+                np.save(
+                    args.output_dir / "layer1_winding.npy",
+                    winding_state,
+                    allow_pickle=True,
+                )
+                print(
+                    f"Saved winding diagnostics to {args.output_dir / 'layer1_winding.npy'}"
+                )
+            # Reset winding accumulators after saving.
+            window_wind_total_sum = 0.0
+            window_wind_clip_count = 0
+            window_wind_k_hist = np.zeros(
+                len(config.LAYER1_WINDING_K), dtype=np.int64
+            )
 
     print("Layer-1 training finished.")
 

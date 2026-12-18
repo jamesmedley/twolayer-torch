@@ -316,14 +316,20 @@ def load_basis(path: Path, n_input_dims: int) -> torch.Tensor:
 def load_energy_history(checkpoints: Path) -> np.ndarray | None:
     """Load layer-1 energy history.
 
-    Returns a 1D array of total energy (legacy `.npy` / checkpoints saved
+    Returns a 1D array of total energy (legacy ``.npy`` / checkpoints saved
     before component logging) or a 2D array of shape ``(n, 4)`` with columns
     ``(total, reconstruction, sparsity, slowness)`` for checkpoints saved
     after component logging was added (legacy, all columns coefficient-
     weighted), or a 2D array of shape ``(n, 5)`` with columns
     ``(total_weighted, reconstruction_raw, sparsity_raw, amplitude_raw,
     phase_raw)`` for checkpoints saved after the raw-component format was
-    added (phase column is zero when phase-linearity was not enabled).
+    added (phase column is zero when phase-linearity was not enabled), or a
+    2D array of shape ``(n, 6)`` with columns
+    ``(total_weighted, reconstruction_raw, winding_raw, sparse_raw,
+    amplitude_raw, phase_raw)`` for checkpoints saved with the normalised
+    winding loss (amplitude column holds slowness in non-winding mode and is
+    zero in winding mode; phase column is zero when phase-linearity was not
+    enabled).
     """
     path = checkpoints / "layer1_energy.npy"
     if path.is_file():
@@ -1100,10 +1106,11 @@ def plot_layer1_energy(
         save_figure(fig, output_path)
         return
 
-    if history.ndim != 2 or history.shape[1] not in (4, 5):
+    if history.ndim != 2 or history.shape[1] not in (4, 5, 6):
         raise ValueError(
             f"Unsupported energy history shape {history.shape}; "
-            "expected 1D, (n, 4) legacy, or (n, 5) layer-1 history."
+            "expected 1D, (n, 4) legacy, (n, 5) layer-1 history, or "
+            "(n, 6) layer-1 history with winding."
         )
 
     weighted_total = history[:, 0]
@@ -1133,7 +1140,7 @@ def plot_layer1_energy(
         ax.legend(fontsize=8, loc="best")
 
     # Build the list of component columns, normalized across the legacy
-    # (n, 4) and new (n, 5) formats. Omit any column that is all zeros
+    # (n, 4), (n, 5) and (n, 6) formats. Omit any column that is all zeros
     # (i.e. the term was not logged / not used in that run).
     if history.shape[1] == 4:
         # Legacy format: all four columns are coefficient-weighted.
@@ -1142,13 +1149,24 @@ def plot_layer1_energy(
             ("Sparsity", history[:, 2], "tab:green", True),
             ("Slowness", history[:, 3], "tab:red", True),
         ]
-    else:
-        # New (n, 5) format: col 0 weighted total, cols 1-4 raw components.
+    elif history.shape[1] == 5:
+        # (n, 5) format: col 0 weighted total, cols 1-4 raw components.
         component_cols = [
             ("Reconstruction", history[:, 1], "tab:orange", False),
             ("Sparsity", history[:, 2], "tab:green", False),
             ("Amplitude", history[:, 3], "tab:red", False),
             ("Phase-linearity", history[:, 4], "tab:purple", False),
+        ]
+    else:
+        # (n, 6) format: col 0 weighted total, cols 1-5 raw components
+        # (reconstruction, winding, amplitude sparsity, amplitude/slowness,
+        # phase-linearity).
+        component_cols = [
+            ("Reconstruction", history[:, 1], "tab:orange", False),
+            ("Winding", history[:, 2], "tab:green", False),
+            ("Amplitude sparsity", history[:, 3], "tab:red", False),
+            ("Amplitude", history[:, 4], "tab:purple", False),
+            ("Phase-linearity", history[:, 5], "tab:brown", False),
         ]
 
     components = [
@@ -1955,10 +1973,15 @@ def _laplacian_pdf(a: np.ndarray, b: float) -> np.ndarray:
     return np.exp(-np.maximum(a, 0.0) / b) / max(b, 1e-12)
 
 
-def _gaussian_pdf(a: np.ndarray, mu: float, sigma: float) -> np.ndarray:
-    """Zero-centered Gaussian PDF evaluated at non-negative ``a``."""
+def _cauchy_pdf(a: np.ndarray, sigma: float) -> np.ndarray:
+    """Half-Cauchy PDF for non-negative amplitudes ``2 / (pi * sigma * (1 + (a/sigma)^2))``.
+
+    Matches the layer-1 Cauchy sparsity penalty ``log(1 + (a/sigma)^2)`` (its
+    negative log is proportional to this kernel), normalized over ``a >= 0``.
+    """
     sigma = max(sigma, 1e-12)
-    return np.exp(-0.5 * ((a - mu) / sigma) ** 2) / (sigma * np.sqrt(2.0 * np.pi))
+    a = np.maximum(a, 0.0)
+    return 2.0 / (math.pi * sigma * (1.0 + (a / sigma) ** 2))
 
 
 def plot_amplitude_distribution(
@@ -1967,8 +1990,9 @@ def plot_amplitude_distribution(
     *,
     n_videos: int,
     title: str = "Average layer-1 amplitude distribution",
+    sigma_c: float | None = None,
 ) -> None:
-    """Histogram of flattened amplitudes vs. fitted Laplacian and Gaussian.
+    """Histogram of flattened amplitudes vs. fitted half-Laplacian and half-Cauchy.
 
     ``a`` is flattened over batch, time and features so the figure shows the
     average amplitude distribution across the whole batch.
@@ -1984,14 +2008,15 @@ def plot_amplitude_distribution(
     std = float(a.std())
     frac_zero = float((a == 0.0).mean())
     frac_active = float((a > 0.2).mean())
-    positive = a[a > 0]
-    b_scale = float(positive.mean()) if positive.size else float("nan")
+    b_scale = float(config.LAYER1_SIGMA_SP_A)
+    if sigma_c is None:
+        sigma_c = float(config.LAYER1_SIGMA_SP_A)
 
-    hist_bins = np.logspace(np.log10(max(a.min(), 1e-8)), np.log10(a.max() + 1e-12), 60)
+    hist_bins = np.linspace(0.0, a.max(), 60)
     hist, bin_edges = np.histogram(a, bins=hist_bins, density=True)
     keep = hist > 0
     hist = hist[keep]
-    bin_centers = np.sqrt(bin_edges[:-1][keep] * bin_edges[1:][keep])
+    bin_centers = 0.5 * (bin_edges[:-1][keep] + bin_edges[1:][keep])
     widths = np.diff(bin_edges)[keep]
 
     xs = np.linspace(0.0, a.max() + 1e-9, 400)
@@ -2019,19 +2044,17 @@ def plot_amplitude_distribution(
         )
     axis.plot(
         xs,
-        _gaussian_pdf(xs, mean, std),
-        color="tab:green",
-        ls="--",
+        _cauchy_pdf(xs, sigma_c),
+        color="tab:purple",
+        ls=":",
         linewidth=2,
-        label=f"Gaussian mu={mean:.3f} sigma={std:.3f}",
+        label=f"half-Cauchy sigma_c={sigma_c:.3f}",
     )
 
-    axis.set_xscale("log")
-    axis.set_yscale("log")
     axis.set_xlabel("Amplitude a")
-    axis.set_ylabel("Density")
+    axis.set_ylabel("Probability density")
     axis.set_title(title)
-    axis.grid(True, alpha=0.3, which="both")
+    axis.grid(True, alpha=0.3)
     axis.legend(fontsize=8, loc="best")
 
     stats = (
@@ -2041,7 +2064,8 @@ def plot_amplitude_distribution(
         f"std={std:.4f}\n"
         f"frac zero={frac_zero:.3f}\n"
         f"frac active (>0.2)={frac_active:.3f}\n"
-        f"Laplacian b={b_scale:.4f}"
+        f"Laplacian b={b_scale:.4f}\n"
+        f"Cauchy sigma_c={sigma_c:.4f}"
     )
     axis.text(
         0.98,

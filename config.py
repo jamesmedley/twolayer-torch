@@ -22,7 +22,7 @@ OUTPUT_DIR = _PROJECT_ROOT / "output"
 # Data
 # ---------------------------------------------------------------------------
 PATCH_SIZE = 32
-CLIP_LENGTH = 64 # if patch size=64 then set to 32 due to memory on GPU
+CLIP_LENGTH = 32 # if patch size=64 then set to 32 due to memory on GPU
 CROP_MARGIN_TOP = 15
 CROP_MARGIN_LR = 4
 CROP_MARGIN_BOTTOM = 4
@@ -45,17 +45,25 @@ LAYER1_LAMBDA_A = 10.0               # Cauchy sparsity weight
 LAYER1_BETA_A = 0.5                  # adjacent-frame slowness weight (energy uses an extra 0.5)
 LAYER1_BETA_PHI = 100.0                # phase-linearity weight (gated by --phase-linearity; off by default)
 
+LAYER1_SPARSE_PRIOR = "laplace"       # amplitude sparsity prior: "cauchy" (default) or "laplace"
+
 LAYER1_LAMBDA_INV = 100000.0          # all-pairs amplitude consistency weight
 # the bigger this is the more consistent amplitudes become ... if we know form should be constant we can set this to a large value, sparsity is unaffected. 
-
 LAYER1_LAMBDA_SPATIAL = 100000.0        # pixel-overlap-weighted spatial amplitude consistency weight
 # Neutral starting weight; the overlap normalisation makes the penalty a weighted
 # average amplitude disagreement, so this scale is comparable to beta_a. Tune per objective.
 
-LAYER1_SIGMA_SP_A = 0.4              # Cauchy sparsity scale
+LAYER1_SIGMA_SP_A = 1              # Cauchy/Laplace sparsity scale for amplitude sparsity
 LAYER1_A_THRESH = math.exp(-4)       # amplitude threshold for log-amplitude
 LAYER1_SWAP_REAL_IMAG = True         # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
 LAYER1_EPS = 1e-12
+
+# ---------------------------------------------------------------------------
+# Layer 1: complex winding prior (optional, runs alongside amplitude sparsity)
+# ---------------------------------------------------------------------------
+LAYER1_COMPLEX_WINDING = False       # enable the complex winding energy (off by default)
+LAYER1_LAMBDA_WINDING = 300.0          # weight for the normalised winding prior relative to reconstruction
+LAYER1_WINDING_K = tuple(range(-15, 16)) # candidate winding numbers: complete revolutions per cyclic video
 
 # ---------------------------------------------------------------------------
 # Layer 1 inference
@@ -75,15 +83,14 @@ LAYER1_INFER_CONV_TOL = 1e-4
 # ---------------------------------------------------------------------------
 # Layer 1 training
 # ---------------------------------------------------------------------------
-LAYER1_EPOCHS = 400
-LAYER1_ANNEAL_EPOCHS = 80
-LAYER1_TRIALS_PER_EPOCH = 1000  # clips sampled and basis updates per epoch
-LAYER1_BATCH_SIZE = 64          # clips per batched inference call; one basis update per batch
+LAYER1_TOTAL_ITERS = 10000        # total basis-update iterations 
+LAYER1_ANNEAL_ITERS = 1000        # extra iterations at the reduced step target
+LAYER1_BATCH_SIZE = 128          # clips per basis update; one basis update per batch
 LAYER1_ETA = 1e-4
 LAYER1_ETA_TARGET = 0.05
 LAYER1_ETA_ANNEAL_FACTOR = 0.25
-LAYER1_LOG_EVERY = 100
-LAYER1_SAVE_EVERY = 1
+LAYER1_LOG_EVERY = 16           # log every N basis-update iterations
+LAYER1_SAVE_EVERY = 16            # save checkpoint every N basis-update iterations
 SEED = 42
 
 # ---------------------------------------------------------------------------
