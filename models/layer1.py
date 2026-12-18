@@ -33,8 +33,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-import math
-
 import torch
 from torch import Tensor, nn
 
@@ -862,9 +860,10 @@ class Layer1(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Infer ``a`` and ``phi`` with L-BFGS.
 
-        Optimises the energy over unconstrained ``(a, phi)`` then projects
-        amplitudes to non-negative and wraps phases. This converges in far
-        fewer iterations than fixed-step steepest descent.
+        Optimises the energy over unconstrained Softplus-space amplitudes ``u``
+        (with ``a = softplus(u) > 0``) and phases ``phi`` jointly, then returns
+        the Softplus-transformed amplitudes and wrapped phases. This converges
+        in far fewer iterations than fixed-step steepest descent.
         """
         x, was_unbatched = _as_batched(x, "x")
         self._validate_tensor(x, "x")
@@ -877,13 +876,23 @@ class Layer1(nn.Module):
         B, T, M = x.shape
         N = self.n_features
 
-        a, phi = self._initialise_coefficients(x, self.config.infer_init, generator)
+        a_init, phi_init = self._initialise_coefficients(
+            x, self.config.infer_init, generator
+        )
 
-        a_flat = a.reshape(-1).clone().detach().requires_grad_(True)
-        phi_flat = phi.reshape(-1).clone().detach().requires_grad_(True)
+        # Optimise amplitudes in unconstrained Softplus space (a = softplus(u) > 0)
+        # so the L-BFGS search never leaves the feasible non-negative domain.
+        # Exact-zero initial amplitudes are clamped to a small positive floor so
+        # their inverse-Softplus variables stay finite with a non-vanishing
+        # sigmoid gradient.
+        eps = 1e-6
+        a_safe = torch.clamp(a_init, min=eps)
+        u_init = a_safe + torch.log(-torch.expm1(-a_safe))  # softplus^{-1}(a_safe)
+        u_flat = u_init.reshape(-1).clone().detach().requires_grad_(True)
+        phi_flat = phi_init.reshape(-1).clone().detach().requires_grad_(True)
 
         optimizer = torch.optim.LBFGS(
-            [a_flat, phi_flat],
+            [u_flat, phi_flat],
             max_iter=n_iters,
             tolerance_grad=1e-7,
             tolerance_change=1e-9,
@@ -892,7 +901,7 @@ class Layer1(nn.Module):
 
         def closure() -> Tensor:
             optimizer.zero_grad()
-            a = a_flat.reshape(B, T, N)
+            a = nn.functional.softplus(u_flat).reshape(B, T, N)
             phi = phi_flat.reshape(B, T, N)
             energy = self.energy(x, a, phi)
             energy.backward()
@@ -901,11 +910,8 @@ class Layer1(nn.Module):
         optimizer.step(closure)
 
         with torch.no_grad():
-            a = a_flat.reshape(B, T, N)
+            a = nn.functional.softplus(u_flat).reshape(B, T, N)
             phi = phi_flat.reshape(B, T, N)
-            neg = a < 0
-            a = torch.abs(a)
-            phi = torch.where(neg, phi + math.pi, phi)
             phi = ops.wrap_phase(phi)
 
         if was_unbatched:
