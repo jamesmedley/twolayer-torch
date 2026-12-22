@@ -48,7 +48,7 @@ from torch import Tensor
 
 import config
 from . import transforms as _transforms
-from .bsd500_io import images_to_array
+from .image_io import images_to_array
 
 
 @dataclass(frozen=True)

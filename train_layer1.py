@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 import config
+import utils
 from data import (
     BSD500ClipStream,
     BSD500CropMargins,
@@ -27,10 +28,12 @@ from data import (
     Layer1ClipStream,
     PrefetchStream,
     WhiteningParams,
+    circular_mask_operators,
+    detect_data_source,
     make_circular_mask,
-    bsd500_to_whitening_input,
+    images_to_whitening_input,
     learn_whitening,
-    load_bsd500_npy_dir,
+    load_npy_dir,
     load_raw_dataset,
     raster_discontinuity_mask,
     SlidingWindowStream,
@@ -309,7 +312,7 @@ def _parse_args() -> argparse.Namespace:
         "--save-every",
         type=int,
         default=config.LAYER1_SAVE_EVERY,
-        help="Save every N epochs; the final epoch is always saved.",
+        help="Save every N iterations; the final iteration is always saved.",
     )
     parser.add_argument(
         "--resume",
@@ -326,36 +329,9 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if name == "cuda" and not torch.cuda.is_available():
-        raise SystemExit(
-            "CUDA was requested but torch.cuda.is_available() is False."
-        )
-    return torch.device(name)
-
-
 def _load_basis(model: Layer1, path: str | Path) -> None:
     basis = torch.from_numpy(np.load(path)).to(model.A_real.device)
     model.set_basis_(basis)
-
-
-def _resolve_resume_path(path: Path) -> Path:
-    if not path.is_dir():
-        return path
-
-    state_path = path / "layer1_last.pt"
-    if state_path.exists():
-        return state_path
-
-    basis_path = path / "A.npy"
-    if basis_path.exists():
-        return basis_path
-
-    raise FileNotFoundError(
-        f"{path} contains neither layer1_last.pt nor A.npy."
-    )
 
 
 def _save_checkpoint(
@@ -368,13 +344,11 @@ def _save_checkpoint(
     layer_config: Layer1Config,
     whitening,
 ) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    basis = model.A.detach().cpu().numpy().reshape(
-        model.n_input_dims, 1, model.n_features
-    )
-    np.save(output_dir / "A.npy", basis.astype(np.complex64, copy=False))
-
+    basis_np = (
+        model.A.detach().cpu().numpy().reshape(
+            model.n_input_dims, 1, model.n_features
+        )
+    ).astype(np.complex64, copy=False)
     state = {
         "model_state": {
             key: value.detach().cpu()
@@ -393,10 +367,14 @@ def _save_checkpoint(
         "data_rng_state": data_rng.bit_generator.state,
         "torch_rng_state": torch.get_rng_state(),
     }
-    torch.save(state, output_dir / "layer1_last.pt")
-    np.save(
-        output_dir / "layer1_energy.npy",
-        np.asarray(energy_history, dtype=np.float64),
+    utils.save_checkpoint(
+        output_dir=output_dir,
+        basis_np=basis_np,
+        basis_filename="A.npy",
+        state=state,
+        state_filename="layer1_last.pt",
+        energy_history=energy_history,
+        energy_filename="layer1_energy.npy",
     )
 
 def main() -> None:
@@ -475,7 +453,7 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     data_rng = np.random.default_rng(args.seed)
-    device = _resolve_device(args.device)
+    device = utils.resolve_device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Device: {device}")
@@ -485,18 +463,13 @@ def main() -> None:
     # Auto-detect data source: BSD500 npy stills (rotation at sampling time)
     # vs natural-movies chunk binaries (pre-baked video).
     data_root = Path(args.data_root)
-    npy_files = sorted(data_root.glob("*.npy"))
-    chunk_dir = data_root / "vid075-chunks"
-    has_chunks = chunk_dir.is_dir() and any(
-        p.is_file() for p in chunk_dir.iterdir()
-    )
+    use_bsd500, npy_files, has_chunks = detect_data_source(args.data_root)
 
-    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    # Circular mask operators (BSD500 only); None for the natural-movies path.
     w_mask = None
     b_mask = None
-    mask_sum = 1.0
 
-    if args.gaussian_noise or (npy_files and not has_chunks):
+    if args.gaussian_noise or use_bsd500:
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
         if args.gaussian_noise:
             print(
@@ -512,8 +485,8 @@ def main() -> None:
             ).astype(np.float32)
         else:
             print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
-            images = load_bsd500_npy_dir(data_root)
-        raw = bsd500_to_whitening_input(images)
+            images = load_npy_dir(data_root)
+        raw = images_to_whitening_input(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -544,21 +517,11 @@ def main() -> None:
         b_mask = None
         enlarged_patch_size = args.enlarged_patch_size
         if args.circular_mask:
-            m_flat = mask_np.reshape(-1).astype(np.float64)
             if enlarged_patch_size is None:
                 enlarged_patch_size = (
                     args.patch_size + config.LAYER1_MASK_PADDING
                 )
-            m_t = torch.from_numpy(m_flat).to(
-                device=whitening.image_mean.device,
-                dtype=whitening.image_mean.dtype,
-            )
-            D = whitening.dewhiten_matrix  # (P^2, M)
-            W = whitening.whiten_matrix    # (M, P^2)
-            # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
-            w_mask = (D.T * m_t[None, :]) @ W.T
-            # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
-            b_mask = (W * m_t[None, :]) @ D
+            w_mask, b_mask = circular_mask_operators(mask_np, whitening)
 
         if args.sliding_window:
             stream = SlidingWindowStream(
@@ -644,7 +607,6 @@ def main() -> None:
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
         w_mask=w_mask,
-        mask_sum=mask_sum,
     ).to(device)
 
     # Sliding-window adjacent-frame slowness: mask the 32 raster-scan
@@ -689,7 +651,9 @@ def main() -> None:
         print(f"Initialised basis from {args.init_a}")
 
     if args.resume is not None:
-        resume_path = _resolve_resume_path(args.resume)
+        resume_path = utils.resolve_resume_path(
+            args.resume, "layer1_last.pt", "A.npy"
+        )
         if resume_path.suffix.lower() == ".npy":
             _load_basis(model, resume_path)
             print(f"Initialised basis from {resume_path}")
@@ -803,7 +767,7 @@ def main() -> None:
     if args.circular_mask:
         print(
             f"Circular mask: radius={args.mask_radius}px, "
-            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+            f"enlarged_patch={enlarged_patch_size}."
         )
 
     start_time = time.perf_counter()
@@ -996,11 +960,9 @@ def main() -> None:
                     )
                 elif layer_config.spatial_amplitude_consistency:
                     A = a.transpose(1, 2)
-                    lap_t = torch.as_tensor(
-                        model.spatial_laplacian, dtype=a.dtype, device=a.device
-                    )
                     e_amplitude_per_clip = (
-                        (A * (A @ lap_t.t())).sum(dim=(1, 2)) / T
+                        (A * (A @ model.spatial_laplacian.t())).sum(dim=(1, 2))
+                        / T
                     )
                 else:
                     if model.temporal_mask is not None:

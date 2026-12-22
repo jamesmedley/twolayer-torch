@@ -34,7 +34,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import config
-from data.bsd500_io import load_bsd500_npy_dir
+import utils
+from data.image_io import load_npy_dir
 from data.bsd500_video import (
     BSD500CropMargins,
     make_circular_mask,
@@ -42,8 +43,8 @@ from data.bsd500_video import (
 )
 from data.sampling import CropMargins, sample_clips, sample_patches_from_chunk
 from data.sliding_window import sample_sliding_window_videos
-from data.transforms import Whitening
-from data.video_loading import load_raw_dataset
+from data.transforms import Whitening, circular_mask_operators
+from data.video_loading import load_raw_dataset, detect_data_source
 from models import ops
 from models.layer1 import Layer1, Layer1Config
 from models.form_model import FormConfig, FormModel
@@ -369,14 +370,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if name == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("CUDA was requested but is not available.")
-    return torch.device(name)
-
-
 def find_whitening_path(
     checkpoints: Path,
     explicit: Path | None,
@@ -545,20 +538,10 @@ def make_model(
     mask_radius: float = config.LAYER1_MASK_RADIUS,
 ) -> Layer1:
     w_mask: torch.Tensor | None = None
-    mask_sum: float = 1.0
 
     if circular_mask:
-        m_flat = make_circular_mask(whitening.patch_size, mask_radius).reshape(
-            -1
-        ).astype(np.float64)
-        m_t = torch.from_numpy(m_flat).to(
-            device=whitening.image_mean.device,
-            dtype=whitening.image_mean.dtype,
-        )
-        D = whitening.dewhiten_matrix  # (P^2, M)
-        W = whitening.whiten_matrix    # (M, P^2)
-        # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
-        w_mask = (D.T * m_t[None, :]) @ W.T
+        mask_np = make_circular_mask(whitening.patch_size, mask_radius)
+        w_mask, _ = circular_mask_operators(mask_np, whitening)
 
     model = Layer1(
         n_input_dims=whitening.M,
@@ -581,7 +564,6 @@ def make_model(
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(seed),
         w_mask=w_mask,
-        mask_sum=mask_sum,
     ).to(device)
     model.set_basis_(basis.to(device))
     model.normalise_()
@@ -1429,21 +1411,9 @@ def reconstruct_two_layer(
         a_hat = torch.exp(torch.clamp(loga_unstd, min=a_min))
 
         # ---- Layer-2 motion: infer w from phase differences --------------
-        phi_dot = torch.cat(
-            (
-                phi.narrow(-2, 0, 1),
-                ops.wrap_phase(
-                    phi.narrow(-2, 1, phi.size(-2) - 1)
-                    - phi.narrow(-2, 0, phi.size(-2) - 1)
-                ),
-            ),
-            dim=-2,
+        phi_dot, active = Layer2.phi_dot_and_active_mask(
+            a, phi, config.LAYER2_MOTION_A_THRESH
         )
-        base = (a[..., 1:, :] > config.LAYER2_MOTION_A_THRESH) & (
-            a[..., :-1, :] > config.LAYER2_MOTION_A_THRESH
-        )
-        zeros = a.new_zeros((*a.shape[:-2], 1, a.shape[-1]), dtype=torch.bool)
-        active = torch.cat((zeros, base), dim=-2).to(phi_dot.dtype)
 
         w = motion_model.infer_lbfgs(phi_dot, active)
 
@@ -2160,7 +2130,7 @@ def sample_batch_clips(
 
     if args.sliding_window:
         if stills is None:
-            stills = load_bsd500_npy_dir(args.bsd500_root)
+            stills = load_npy_dir(args.bsd500_root)
         bsd500_margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -2179,7 +2149,7 @@ def sample_batch_clips(
 
     if args.dataset == "bsd500":
         if stills is None:
-            stills = load_bsd500_npy_dir(args.bsd500_root)
+            stills = load_npy_dir(args.bsd500_root)
         bsd500_margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -2485,21 +2455,9 @@ def infer_motion_activations(
     a_t = torch.from_numpy(a).to(device, dtype=torch.float32)
     phi_t = torch.from_numpy(phi).to(device, dtype=torch.float32)
 
-    phi_dot = torch.cat(
-        (
-            phi_t.narrow(-2, 0, 1),
-            ops.wrap_phase(
-                phi_t.narrow(-2, 1, phi_t.size(-2) - 1)
-                - phi_t.narrow(-2, 0, phi_t.size(-2) - 1)
-            ),
-        ),
-        dim=-2,
+    phi_dot, active = Layer2.phi_dot_and_active_mask(
+        a_t, phi_t, config.LAYER2_MOTION_A_THRESH
     )
-    base = (a_t[..., 1:, :] > config.LAYER2_MOTION_A_THRESH) & (
-        a_t[..., :-1, :] > config.LAYER2_MOTION_A_THRESH
-    )
-    zeros = a_t.new_zeros((*a_t.shape[:-2], 1, a_t.shape[-1]), dtype=torch.bool)
-    active = torch.cat((zeros, base), dim=-2).to(phi_dot.dtype)
 
     with torch.no_grad():
         w = motion_model.infer_lbfgs(phi_dot, active)
@@ -2646,7 +2604,7 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)
 
-    device = resolve_device(args.device)
+    device = utils.resolve_device(args.device)
     whitening_path = find_whitening_path(checkpoints, args.whitening)
     whitening = load_whitening(whitening_path).to(device)
     basis = load_basis(basis_path, whitening.M).to(device)
@@ -2879,11 +2837,11 @@ def main() -> None:
             print(f"Skipping raw-data analysis: {exc}")
     elif args.dataset == "bsd500":
         try:
-            stills = load_bsd500_npy_dir(args.bsd500_root)
+            stills = load_npy_dir(args.bsd500_root)
         except FileNotFoundError as exc:
             raise SystemExit(
                 f"BSD500 npy stills not found: {exc}. Run "
-                f"`scripts/convert_bsd500.py` to generate them first."
+                f"`scripts/convert_images.py` to generate them first."
             )
         bsd500_margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,

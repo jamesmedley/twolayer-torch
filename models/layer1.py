@@ -34,6 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import math
+import numpy as np
 
 import torch
 from torch import Tensor, nn
@@ -94,11 +95,11 @@ class Layer1Config:
     n_infer_iters: int = LAYER1_INFER_ITERS  # number of inference iterations
     step_a: float = LAYER1_STEP_A  # step size of amplitude updates
     step_phi: float = LAYER1_STEP_PHI  # step size of phase updates
-    natural_gradient: bool = LAYER1_NATURAL_GRADIENT  
-    infer_init: str = LAYER1_INFER_INIT  #
-    reset_phase_on_negative_a: bool = LAYER1_RESET_PHASE_ON_NEGATIVE_A  #
+    natural_gradient: bool = LAYER1_NATURAL_GRADIENT  # use natural-gradient coefficient updates
+    infer_init: str = LAYER1_INFER_INIT  # coefficient initialisation: 'correlation', 'random' or 'zeros'
+    reset_phase_on_negative_a: bool = LAYER1_RESET_PHASE_ON_NEGATIVE_A  # reset phase to correlation angle when amplitude clamps at zero
 
-    swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  #
+    swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  # swap Re/Im of Gram-Schmidt-projected basis
     eps: float = LAYER1_EPS  # epsilon for normalisation
     infer_conv_tol: float = LAYER1_INFER_CONV_TOL  # convergence exit tolerance
 
@@ -192,6 +193,12 @@ def fixed_winding_assignment(
     return [int(math.floor(j * k_count / n_features)) for j in range(n_features)]
 
 
+def load_layer1_basis(model: Layer1, path: str | Path) -> None:
+    """Load a complex basis ``A.npy`` into a :class:`Layer1` model in place."""
+    basis = torch.from_numpy(np.load(path)).to(model.A_real.device)
+    model.set_basis_(basis)
+
+
 class Layer1(nn.Module):
     """Complex first-layer basis with MAP inference and basis updates.
 
@@ -225,7 +232,6 @@ class Layer1(nn.Module):
         dtype: torch.dtype = torch.float32,
         generator: torch.Generator | None = None,
         w_mask: Tensor | None = None,
-        mask_sum: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -267,7 +273,6 @@ class Layer1(nn.Module):
         self.register_buffer("noise_weights", weights)
 
         self.w_mask: Tensor | None = w_mask
-        self.mask_sum: float = float(mask_sum)
 
         if self.config.spatial_amplitude_consistency and self.config.all_pairs_amplitude_consistency:
             raise ValueError(
@@ -848,12 +853,10 @@ class Layer1(nn.Module):
             _restore_batch(grad_phi, phi_unbatched),
         )
 
-    def basis_gradient_from_terms(self, terms: Layer1Terms) -> Tensor:
+    def _basis_gradient_from_terms(self, terms: Layer1Terms) -> Tensor:
         """Analytic gradient ``dE/dA`` with shape ``(M, N)``, complex.
 
-        This is the basis-gradient half of :meth:`basis_gradient`, exposed so
-        callers that already hold :class:`Layer1Terms` (for example one clip
-        of an inference batch) can reuse them.
+        This is the basis-gradient half of :meth:`basis_gradient`.
         """
         residual = terms.weighted_residual.reshape(-1, self.n_input_dims)
         coefficients = terms.coefficients.reshape(-1, self.n_features)
@@ -865,7 +868,7 @@ class Layer1(nn.Module):
     def basis_gradient(self, x: Tensor, a: Tensor, phi: Tensor) -> Tensor:
         """Analytic gradient ``dE/dA`` with shape ``(M, N)``, complex."""
         x, a, phi, _, _, _ = self._prepare(x, a, phi)
-        return self.basis_gradient_from_terms(self._terms(x, a, phi))
+        return self._basis_gradient_from_terms(self._terms(x, a, phi))
 
     # ------------------------------------------------------------------
     # Inference
@@ -1427,4 +1430,4 @@ class Layer1(nn.Module):
         )
 
 
-__all__ = ["Layer1Config", "Layer1Terms", "Layer1"]
+__all__ = ["Layer1Config", "Layer1Terms", "Layer1", "load_layer1_basis"]

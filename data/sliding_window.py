@@ -30,7 +30,6 @@ training time. The whitening patch size must equal ``window_size``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -40,7 +39,7 @@ from torch import Tensor
 import config
 from . import transforms as _transforms
 from .bsd500_video import BSD500CropMargins
-from .bsd500_io import images_to_array
+from .image_io import images_to_array
 
 
 def sample_sliding_window_videos(
@@ -225,19 +224,6 @@ def get_window_positions(
     sy, sx = np.meshgrid(offsets, offsets, indexing="ij")  # sy major, sx minor
     positions = np.stack((sy.ravel(), sx.ravel()), axis=-1)  # (scanline**2, 2)
     return positions.astype(np.float32)
-
-
-@dataclass(frozen=True)
-class SlidingWindowCropMargins:
-    """Spatial margins excluded when sampling source-patch origins.
-
-    Alias of :class:`BSD500CropMargins` kept for a self-contained API.
-    """
-
-    top: int = 15
-    left: int = 4
-    right: int = 4
-    bottom: int = 4
 
 
 class SlidingWindowStream:

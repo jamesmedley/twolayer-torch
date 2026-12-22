@@ -45,6 +45,32 @@ def find_chunk_dir(data_root: str | Path) -> Path:
     )
 
 
+def detect_data_source(
+    data_root: str | Path,
+) -> tuple[bool, list[Path], bool]:
+    """Detect whether ``data_root`` holds BSD500 npy stills or movie chunks.
+
+    Returns ``(use_bsd500, npy_files, has_chunks)``:
+
+    * ``use_bsd500`` — True when ``*.npy`` stills are present and no chunk
+      directory exists, so the data should be treated as BSD500 stills.
+    * ``npy_files`` — sorted list of ``*.npy`` files in ``data_root``.
+    * ``has_chunks`` — True when a ``vid075-chunks`` directory (or chunk files
+      in ``data_root`` itself) is present.
+
+    The three training scripts and ``analysis/analyse.py`` previously repeated
+    this exact detection inline; this is the single shared implementation.
+    """
+    root = Path(data_root)
+    npy_files = sorted(root.glob("*.npy"))
+    chunk_dir = root / "vid075-chunks"
+    has_chunks = chunk_dir.is_dir() and any(
+        p.is_file() for p in chunk_dir.iterdir()
+    )
+    use_bsd500 = bool(npy_files and not has_chunks)
+    return use_bsd500, npy_files, has_chunks
+
+
 def load_raw_dataset(
     data_root: str | Path,
     *,

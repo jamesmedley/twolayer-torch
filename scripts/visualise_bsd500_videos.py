@@ -31,7 +31,7 @@ import numpy as np
 import config
 from data import (
     BSD500CropMargins,
-    load_bsd500_npy_dir,
+    load_npy_dir,
     make_circular_mask,
     sample_bsd500_clips,
 )
@@ -160,7 +160,7 @@ def _generate_from_npydir(
 
     Rotation is applied at sampling time.
     """
-    images = load_bsd500_npy_dir(npydir)
+    images = load_npy_dir(npydir)
     return sample_bsd500_clips(
         images,
         n_clips,
