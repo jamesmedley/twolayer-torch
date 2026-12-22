@@ -178,7 +178,9 @@ def learn_whitening(
     if patches_per_crop is None:
         patches_per_crop = config.WHITENING_PATCHES_PER_CROP
 
-    raw = np.asarray(raw)
+    raw = np.asarray(raw) if not (
+        hasattr(raw, "shape") and hasattr(raw, "__getitem__")
+    ) else raw
     if raw.ndim != 4:
         raise ValueError(
             f"raw must have shape (n_chunks, T, H, W), got {raw.shape}."

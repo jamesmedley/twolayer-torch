@@ -31,10 +31,10 @@ from data import (
     circular_mask_operators,
     detect_data_source,
     make_circular_mask,
-    images_to_whitening_input,
     learn_whitening,
-    load_npy_dir,
     load_raw_dataset,
+    NpyImageCollection,
+    NpyImageWhiteningInput,
     raster_discontinuity_mask,
     SlidingWindowStream,
     get_window_positions,
@@ -484,9 +484,12 @@ def main() -> None:
                 )
             ).astype(np.float32)
         else:
-            print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
-            images = load_npy_dir(data_root)
-        raw = images_to_whitening_input(images)
+            print(
+                f"Detected {len(npy_files)} npy stills in {data_root} "
+                "(lazy, memory-mapped loading)."
+            )
+            images = NpyImageCollection(data_root)
+        raw = NpyImageWhiteningInput(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,

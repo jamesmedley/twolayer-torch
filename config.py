@@ -41,7 +41,7 @@ WHITENING_PATCHES_PER_CROP = 20
 # Layer 1: complex basis A
 # ---------------------------------------------------------------------------
 LAYER1_N_FEATURES = PATCH_SIZE**2    # overcomplete basis = patch size squared
-LAYER1_LAMBDA_A = 15.0               # Cauchy sparsity weight
+LAYER1_LAMBDA_A = 10.0               # Cauchy sparsity weight
 LAYER1_BETA_A = 0.5                  # adjacent-frame slowness weight (energy uses an extra 0.5)
 LAYER1_BETA_PHI = 100.0                # phase-linearity weight (gated by --phase-linearity; off by default)
 

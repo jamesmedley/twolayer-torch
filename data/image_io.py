@@ -166,3 +166,92 @@ def load_npy_dir(npydir: str | Path) -> np.ndarray:
         raise FileNotFoundError(f"No .npy files found in {npydir}.")
     arrays = [np.load(p).astype(np.float32, copy=False) for p in paths]
     return np.stack(arrays, axis=0)
+
+
+class NpyImageCollection:
+    """Memory-mapped, lazy access to same-shaped ``.npy`` stills.
+
+    Scans ``*.npy`` files under ``npydir`` at construction time but loads
+    nothing into memory. Individual images are loaded on demand via
+    :meth:`load_one` or :meth:`load_batch`, which return NumPy arrays backed by
+    ``mmap_mode='r'`` so only the touched pages are resident.
+
+    Use this instead of :func:`load_npy_dir` for datasets too large to hold in
+    RAM (e.g. 100k+ full-resolution stills).
+    """
+
+    def __init__(self, npydir: str | Path) -> None:
+        root = Path(npydir)
+        self.paths = sorted(root.glob("*.npy"))
+        if not self.paths:
+            raise FileNotFoundError(f"No .npy files found in {npydir}.")
+        first = np.load(self.paths[0], mmap_mode="r")
+        if first.ndim != 2:
+            raise ValueError(
+                f"npy files must have shape (H, W), got {first.shape}."
+            )
+        self.shape = (len(self.paths),) + first.shape
+        self.dtype = np.float32
+        self._ndim = 3
+        # Reusable buffer for load_batch to avoid re-allocating a new (B, H, W)
+        # array on every call.
+        self._batch_buffer: np.ndarray | None = None
+
+    @property
+    def ndim(self) -> int:
+        return self._ndim
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def load_one(self, index: int) -> np.ndarray:
+        """Load a single still ``(H, W)`` as a read-only memory-mapped array."""
+        return np.load(self.paths[index], mmap_mode="r").astype(
+            np.float32, copy=False
+        )
+
+    def load_batch(self, indices) -> np.ndarray:
+        """Load ``(B, H, W)`` for the given indices (array or iterable)."""
+        idx = list(indices)
+        n = len(idx)
+        h, w = self.shape[1], self.shape[2]
+        if self._batch_buffer is None or self._batch_buffer.shape[0] < n:
+            self._batch_buffer = np.empty((n, h, w), dtype=np.float32)
+        buffer = self._batch_buffer[:n]
+        for j, i in enumerate(idx):
+            buffer[j] = self.load_one(i)
+        return buffer.copy()
+
+
+def lazy_load_npy_dir(npydir: str | Path) -> NpyImageCollection:
+    """Return a lazy :class:`NpyImageCollection` over ``.npy`` files in ``npydir``."""
+    return NpyImageCollection(npydir)
+
+
+class NpyImageWhiteningInput:
+    """Present an :class:`NpyImageCollection` as ``(N, 1, H, W)`` for whitening.
+
+    ``learn_whitening`` expects ``(n_chunks, T, H, W)`` and samples spatial
+    patches from frame 0 of a random chunk. Wrapping stills this way reuses that
+    path unchanged (``T=1``) without materialising the full ``(N, 1, H, W)``
+    array in memory: each still is memory-mapped and loaded one at a time.
+    """
+
+    def __init__(self, collection: NpyImageCollection) -> None:
+        self.collection = collection
+        self.shape = (len(collection), 1, *collection.shape[1:])
+        self.dtype = np.float32
+        self._ndim = 4
+
+    @property
+    def ndim(self) -> int:
+        return self._ndim
+
+    def __len__(self) -> int:
+        return len(self.collection)
+
+    def __getitem__(self, index: int) -> np.ndarray:
+        """Return still ``index`` as ``(1, H, W)`` (memory-mapped)."""
+        return self.collection.load_one(index)[None, ...]
+
+
