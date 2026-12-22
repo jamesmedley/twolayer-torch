@@ -36,7 +36,7 @@ from data import (
     SlidingWindowStream,
     get_window_positions,
 )
-from models.layer1 import Layer1, Layer1Config
+from models.layer1 import Layer1, Layer1Config, fixed_winding_assignment
 from models import ops
 from models.ops import build_overlap_laplacian, winding_energy
 
@@ -202,6 +202,15 @@ def _parse_args() -> argparse.Namespace:
         f"(default {config.LAYER1_BETA_PHI}).",
     )
     parser.add_argument(
+        "--constant-amplitude",
+        action="store_true",
+        default=False,
+        help="Infer one shared amplitude per video (constant across frames) "
+        "with time-dependent phase, instead of per-frame amplitudes. Only "
+        "sparsity and phase-linearity penalties apply; amplitude consistency "
+        "penalties are disallowed in this mode.",
+    )
+    parser.add_argument(
         "--complex-winding",
         action="store_true",
         default=False,
@@ -209,6 +218,19 @@ def _parse_args() -> argparse.Namespace:
         "operating directly on complex coefficients. Runs independently of the "
         "amplitude-sparsity penalty, which is controlled by --lambda-a and "
         "--sparse-prior. Mutually exclusive with --phase-linearity, "
+        "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+        "and --sliding-window. Compatible with --circular-mask. Default off.",
+    )
+    parser.add_argument(
+        "--fixed-winding",
+        action="store_true",
+        default=False,
+        help="Use the fixed-winding constant-amplitude latent model: one "
+        "complex coefficient per video and basis function with a prescribed "
+        "fixed temporal winding number per basis function. The energy contains "
+        "only reconstruction error and amplitude sparsity; no winding, "
+        "slowness or phase-linearity penalties are applied. Mutually exclusive "
+        "with --complex-winding, --constant-amplitude, --phase-linearity, "
         "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
         "and --sliding-window. Compatible with --circular-mask. Default off.",
     )
@@ -365,6 +387,9 @@ def _save_checkpoint(
         "whitening_settings": np.asarray(whitening.settings),
         "n_input_dims": int(model.n_input_dims),
         "n_features": int(model.n_features),
+        "fixed_winding_k": fixed_winding_assignment(
+            model.n_features, layer_config.winding_K
+        ),
         "data_rng_state": data_rng.bit_generator.state,
         "torch_rng_state": torch.get_rng_state(),
     }
@@ -419,6 +444,33 @@ def main() -> None:
             "--complex-winding is mutually exclusive with --phase-linearity, "
             "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
             "and --sliding-window; set only one amplitude/phase regularisation mode."
+        )
+
+    if args.fixed_winding and (
+        args.complex_winding
+        or args.constant_amplitude
+        or args.phase_linearity
+        or args.all_pairs_amplitude_consistency
+        or args.spatial_amplitude_consistency
+        or args.sliding_window
+    ):
+        raise SystemExit(
+            "--fixed-winding is mutually exclusive with --complex-winding, "
+            "--constant-amplitude, --phase-linearity, "
+            "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+            "and --sliding-window; set only one energy/latent formulation."
+        )
+
+    if args.constant_amplitude and (
+        args.all_pairs_amplitude_consistency
+        or args.spatial_amplitude_consistency
+    ):
+        raise SystemExit(
+            "--constant-amplitude is mutually exclusive with "
+            "--all-pairs-amplitude-consistency and "
+            "--spatial-amplitude-consistency; "
+            "shared video-level amplitudes are incompatible with "
+            "within-video amplitude consistency penalties."
         )
 
     torch.manual_seed(args.seed)
@@ -579,6 +631,7 @@ def main() -> None:
         phase_linearity=args.phase_linearity,
         beta_phi=args.beta_phi,
         complex_winding=args.complex_winding,
+        fixed_winding=args.fixed_winding,
         lambda_winding=args.lambda_winding,
         lambda_a=args.lambda_a,
         sparse_prior=args.sparse_prior,
@@ -701,6 +754,11 @@ def main() -> None:
             f"Amplitude consistency mode: pixel-overlap-weighted spatial, "
             f"lambda_spatial={args.lambda_spatial}."
         )
+    elif args.constant_amplitude:
+        print(
+            "Constant-amplitude mode: shared per-video amplitude, "
+            "sparsity + phase-linearity only (no amplitude slowness)."
+        )
     elif args.sliding_window:
         print(
             f"Amplitude slowness mode: adjacent-frame penalty on sliding "
@@ -710,6 +768,12 @@ def main() -> None:
     elif args.complex_winding:
         # Message printed below; skip the default slowness line.
         pass
+    elif args.fixed_winding:
+        print(
+            "Fixed-winding mode: one complex coefficient per video and basis "
+            "function, fixed temporal winding, reconstruction + amplitude "
+            "sparsity only."
+        )
     else:
         print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
 
@@ -722,6 +786,18 @@ def main() -> None:
         print(
             f"Complex winding prior: enabled, lambda_winding={args.lambda_winding}, "
             f"K={config.LAYER1_WINDING_K}."
+        )
+
+    if args.fixed_winding:
+        k = fixed_winding_assignment(model.n_features, config.LAYER1_WINDING_K)
+        counts = {int(k_val): int((np.array(k) == k_val).sum()) for k_val in config.LAYER1_WINDING_K}
+        print(
+            f"Fixed-winding energy: enabled, lambda_a={args.lambda_a}, "
+            f"sparse_prior={args.sparse_prior}, sigma={config.LAYER1_SIGMA_SP_A}."
+        )
+        print(
+            f"Fixed-winding assignment: N={model.n_features}, K={len(config.LAYER1_WINDING_K)}, "
+            f"per-k counts={counts}."
         )
 
     if args.circular_mask:
@@ -789,6 +865,18 @@ def main() -> None:
             a, phi, z = model.infer_lbfgs_complex(
                 x, n_iters=args.infer_iters
             )
+        elif layer_config.fixed_winding:
+            c = model.infer_lbfgs_fixed_winding(
+                x, n_iters=args.infer_iters
+            )
+            z = model._generate_z(c, T)
+            a = c.abs()
+            phi = torch.angle(c)
+        elif args.constant_amplitude:
+            a, phi = model.infer_lbfgs_constant_amplitude(
+                x, n_iters=args.infer_iters
+            )
+            z = None
         else:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
             z = None
@@ -840,6 +928,45 @@ def main() -> None:
                 e_total_per_clip = (
                     e_recon_per_clip
                     + layer_config.lambda_winding * e_wind_raw_per_clip
+                    + layer_config.lambda_a * e_sparse_raw_per_clip
+                )
+            elif layer_config.fixed_winding:
+                terms = model._terms_fixed_winding(x, c)
+                # per-clip reconstruction energy
+                if model.w_mask is not None:
+                    masked_residual = terms.residual @ model.w_mask
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * masked_residual).sum(
+                            dim=(1, 2)
+                        )
+                        / T
+                    )
+                else:
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * terms.residual).sum(
+                            dim=(1, 2)
+                        )
+                        / T
+                    )
+                # per-clip amplitude sparsity on |c|, raw (unweighted). One
+                # coefficient per video; the energy scales by T so the
+                # per-clip-frame value equals the per-video sum over j.
+                if layer_config.sparse_prior == "cauchy":
+                    sparse_pen = ops.cauchy_penalty(
+                        c.abs(), layer_config.sigma_sp_a
+                    )
+                else:
+                    sparse_pen = ops.laplace_penalty(
+                        c.abs(), layer_config.sigma_sp_a
+                    )
+                e_sparse_raw_per_clip = sparse_pen.sum(dim=1)
+                e_sparse_per_clip = e_sparse_raw_per_clip
+                e_amplitude_per_clip = x.new_zeros(n_in_batch)
+                e_phase_per_clip = x.new_zeros(n_in_batch)
+                e_total_per_clip = (
+                    e_recon_per_clip
                     + layer_config.lambda_a * e_sparse_raw_per_clip
                 )
             else:
@@ -942,6 +1069,8 @@ def main() -> None:
         # is computed (no parity correction needed).
         with torch.no_grad():
             if layer_config.complex_winding:
+                grad_A = model.basis_gradient_from_z(x, z)
+            elif layer_config.fixed_winding:
                 grad_A = model.basis_gradient_from_z(x, z)
             else:
                 grad_A = model.basis_gradient(x, a, phi)
