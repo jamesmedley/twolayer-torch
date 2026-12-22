@@ -24,6 +24,7 @@ Optional arguments:
 from __future__ import annotations
 
 import argparse
+import glob
 import math
 import sys
 from pathlib import Path
@@ -316,9 +317,8 @@ class ComplexCoefficientExplorer(tk.Tk):
 
         # Try to load a whitening file sitting next to the new basis.
         candidate = Path(path).parent / "whitening_patch*.npz"
-        import glob as _glob
 
-        matches = sorted(_glob.glob(str(candidate)))
+        matches = sorted(glob.glob(str(candidate)))
         whiten_path = Path(matches[0]) if matches else None
         whitening = load_whitening(whiten_path) if whiten_path else None
         dewhiten = whitening[0] if whitening else None
@@ -342,11 +342,6 @@ class ComplexCoefficientExplorer(tk.Tk):
 
         title_space = "pixel (dewhitened)" if self.using_pixel_space else "whitened (raw)"
         self.title(f"Complex Coefficient Explorer — {path} [{title_space}]")
-        for child in self.winfo_children():
-            if isinstance(child, ttk.Frame):
-                for grand in child.winfo_children():
-                    if isinstance(grand, ttk.Label) and grand.winfo_class() == "TLabel":
-                        pass  # info label updated below
         # Refresh the info label (rebuilt text).
         self._refresh_info_label(title_space)
         self.index_info.config(text=f"of {self.n_features}")

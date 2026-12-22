@@ -33,15 +33,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+import math
+import numpy as np
+
 import torch
 from torch import Tensor, nn
 
 from config import (
-    LAYER1_A_THRESH,
     LAYER1_BETA_A,
     LAYER1_BETA_PHI,
     LAYER1_COMPLEX_WINDING,
     LAYER1_EPS,
+    LAYER1_FIXED_WINDING,
     LAYER1_INFER_INIT,
     LAYER1_INFER_ITERS,
     LAYER1_INFER_CONV_TOL,
@@ -82,21 +85,21 @@ class Layer1Config:
     lambda_spatial: float = LAYER1_LAMBDA_SPATIAL  # spatial amplitude consistency weight
     sigma_sp_a: float = LAYER1_SIGMA_SP_A  # cauchy sparsity scale
     sparse_prior: str = LAYER1_SPARSE_PRIOR  # amplitude sparsity prior: "cauchy" or "laplace"
-    a_thresh: float = LAYER1_A_THRESH  # amplitude threshold for log-amplitude
 
     # Complex winding prior (optional; replaces E_sparse, E_slow, E_phase when enabled)
     complex_winding: bool = LAYER1_COMPLEX_WINDING  # enable winding energy
     lambda_winding: float = LAYER1_LAMBDA_WINDING  # weight of entire winding prior vs reconstruction
     winding_K: tuple[int, ...] = LAYER1_WINDING_K  # candidate winding numbers (revolutions per video)
+    fixed_winding: bool = LAYER1_FIXED_WINDING  # enable fixed-winding constant-amplitude latent model
 
     n_infer_iters: int = LAYER1_INFER_ITERS  # number of inference iterations
     step_a: float = LAYER1_STEP_A  # step size of amplitude updates
     step_phi: float = LAYER1_STEP_PHI  # step size of phase updates
-    natural_gradient: bool = LAYER1_NATURAL_GRADIENT  
-    infer_init: str = LAYER1_INFER_INIT  #
-    reset_phase_on_negative_a: bool = LAYER1_RESET_PHASE_ON_NEGATIVE_A  #
+    natural_gradient: bool = LAYER1_NATURAL_GRADIENT  # use natural-gradient coefficient updates
+    infer_init: str = LAYER1_INFER_INIT  # coefficient initialisation: 'correlation', 'random' or 'zeros'
+    reset_phase_on_negative_a: bool = LAYER1_RESET_PHASE_ON_NEGATIVE_A  # reset phase to correlation angle when amplitude clamps at zero
 
-    swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  #
+    swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  # swap Re/Im of Gram-Schmidt-projected basis
     eps: float = LAYER1_EPS  # epsilon for normalisation
     infer_conv_tol: float = LAYER1_INFER_CONV_TOL  # convergence exit tolerance
 
@@ -166,6 +169,36 @@ def _randn(
     return samples.to(device)
 
 
+def fixed_winding_assignment(
+    n_features: int,
+    winding_K: tuple[int, ...],
+) -> list[int]:
+    """Deterministic per-basis winding-number assignment.
+
+    Assigns ``k_j = floor(j * K / N)`` for basis index ``j``, where ``K`` is the
+    number of configured winding numbers. The assignment is contiguous in basis
+    index order, uniform (run sizes differ by at most one when ``N`` is not
+    divisible by ``K``), deterministic, and fixed throughout training. All
+    returned values lie in ``[0, K - 1]``.
+
+    The winding numbers are not learnable parameters.
+    """
+    n_features = int(n_features)
+    k_values = list(winding_K)
+    k_count = len(k_values)
+    if k_count <= 0:
+        raise ValueError(f"winding_K must be non-empty, got {winding_K!r}.")
+    if n_features <= 0:
+        raise ValueError(f"n_features must be positive, got {n_features}.")
+    return [int(math.floor(j * k_count / n_features)) for j in range(n_features)]
+
+
+def load_layer1_basis(model: Layer1, path: str | Path) -> None:
+    """Load a complex basis ``A.npy`` into a :class:`Layer1` model in place."""
+    basis = torch.from_numpy(np.load(path)).to(model.A_real.device)
+    model.set_basis_(basis)
+
+
 class Layer1(nn.Module):
     """Complex first-layer basis with MAP inference and basis updates.
 
@@ -199,7 +232,6 @@ class Layer1(nn.Module):
         dtype: torch.dtype = torch.float32,
         generator: torch.Generator | None = None,
         w_mask: Tensor | None = None,
-        mask_sum: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -241,7 +273,6 @@ class Layer1(nn.Module):
         self.register_buffer("noise_weights", weights)
 
         self.w_mask: Tensor | None = w_mask
-        self.mask_sum: float = float(mask_sum)
 
         if self.config.spatial_amplitude_consistency and self.config.all_pairs_amplitude_consistency:
             raise ValueError(
@@ -258,6 +289,11 @@ class Layer1(nn.Module):
             "spatial_normalisation",
             torch.tensor(1.0),
         )
+
+        # Fixed-winding template cache: rebuilt lazily when (T, device, dtype)
+        # changes. The winding numbers are fixed and not learnable.
+        self._fixed_winding_template_key: tuple | None = None
+        self._fixed_winding_templates_cache: tuple[Tensor, list[int]] | None = None
 
     def set_temporal_mask(self, mask: Tensor | None) -> None:
         """Set the adjacent-frame transition mask (sliding-window videos).
@@ -607,6 +643,110 @@ class Layer1(nn.Module):
             self._winding_templates_cache = (V, k_values)
         return self._winding_templates_cache
 
+    def _fixed_winding_templates(self, T: int) -> tuple[Tensor, list[int]]:
+        """Retrieve or build cached fixed-winding temporal templates.
+
+        Returns ``(V, k)`` where ``V[j, t] = exp(i * 2 * pi * k_j * t / T)`` has
+        shape ``(N, T)`` and ``k[j]`` is the fixed winding number of basis
+        function ``j``. The templates are determined entirely by the
+        configuration and sequence length; they are not optimised.
+
+        Cached on the module keyed by ``(T, device, dtype)``.
+        """
+        key = (T, self.A_real.device, self.A_real.dtype)
+        if getattr(self, "_fixed_winding_template_key", None) != key:
+            self._fixed_winding_template_key = key
+            k = fixed_winding_assignment(self.n_features, self.config.winding_K)
+            t = torch.arange(T, dtype=self.A_real.dtype, device=self.A_real.device)
+            omega = (
+                2.0
+                * math.pi
+                * torch.tensor(k, dtype=self.A_real.dtype, device=self.A_real.device)
+                / T
+            )
+            # omega[:, None] * t[None, :] -> (N, T)
+            phase = omega.unsqueeze(1) * t.unsqueeze(0)
+            V = torch.exp(1j * phase)
+            self._fixed_winding_templates_cache = (V, k)
+        return self._fixed_winding_templates_cache
+
+    def _generate_z(self, c: Tensor, T: int) -> Tensor:
+        """Generate frame-wise coefficients from fixed-winding coefficients.
+
+        ``c`` has shape ``(B, N)`` (or ``(N,)`` unbatched) and
+        ``z[b, t, j] = c[b, j] * V[j, t]`` where
+        ``V[j, t] = exp(i * 2 * pi * k_j * t / T)``. Returns ``z`` with shape
+        ``(B, T, N)`` (or ``(T, N)`` unbatched).
+        """
+        V, _ = self._fixed_winding_templates(T)  # (N, T)
+        if c.ndim == 1:
+            c = c.unsqueeze(0)  # (N,) -> (1, N)
+        return torch.einsum("bj,jt->btj", c, V)  # (B, N) x (N, T) -> (B, T, N)
+
+    def _terms_fixed_winding(self, x: Tensor, c: Tensor) -> Layer1Terms:
+        """Evaluate reconstruction and amplitude-sparsity energy for fixed ``c``.
+
+        The frame-wise coefficients are generated analytically as
+        ``z[b, t, j] = c[b, j] * exp(i * 2 * pi * k_j * t / T)``. Reconstruction
+        follows the existing convention ``Re(A @ z*)``. Sparsity is applied once
+        per ``(b, j)`` on ``|c|`` and scaled by ``T`` so that ``lambda_a`` keeps
+        its frame-wise meaning relative to reconstruction.
+
+        Returns a :class:`Layer1Terms` with only ``e_recon`` and ``e_sparse``
+        nonzero; ``e_slow``, ``e_phase`` and ``e_wind`` are zero.
+        """
+        x, _ = _as_batched(x, "x")
+        self._validate_tensor(x, "x")
+        if x.shape[-1] != self.n_input_dims:
+            raise ValueError(
+                f"x has {x.shape[-1]} input dimensions, expected "
+                f"{self.n_input_dims}."
+            )
+        if not torch.is_complex(c):
+            raise TypeError(f"c must be complex, got {c.dtype}.")
+        if c.real.dtype != self.A_real.dtype:
+            raise TypeError(
+                f"c has dtype {c.dtype}, expected complex matching {self.A_real.dtype}."
+            )
+        if c.device != self.A_real.device:
+            raise TypeError(
+                f"c is on device {c.device}, expected {self.A_real.device}."
+            )
+        if c.ndim != 2 or c.shape[0] != x.shape[0] or c.shape[1] != self.n_features:
+            raise ValueError(
+                f"c must have shape (B, {self.n_features}) matching x's batch, "
+                f"got {tuple(c.shape)}."
+            )
+
+        T = x.shape[1]
+        z = self._generate_z(c, T)
+        terms = self._terms_complex(x, z)
+
+        # Amplitude sparsity on |c|, summed once per (b, j) and scaled by T.
+        if self.config.sparse_prior == "cauchy":
+            sparse_pen = ops.cauchy_penalty(c.abs(), self.config.sigma_sp_a)
+        else:
+            sparse_pen = ops.laplace_penalty(c.abs(), self.config.sigma_sp_a)
+        e_sparse = self.config.lambda_a * T * sparse_pen.sum()
+
+        zero = x.new_zeros(())
+        return Layer1Terms(
+            reconstruction=terms.reconstruction,
+            residual=terms.residual,
+            weighted_residual=terms.weighted_residual,
+            correlations=terms.correlations,
+            coefficients=terms.coefficients,
+            e_recon=terms.e_recon,
+            e_sparse=e_sparse,
+            e_slow=zero,
+            e_phase=zero,
+            e_wind=zero,
+        )
+
+    def energy_fixed_winding(self, x: Tensor, c: Tensor) -> Tensor:
+        """Total fixed-winding energy: reconstruction plus amplitude sparsity."""
+        return self._terms_fixed_winding(x, c).energy
+
     def terms(self, x: Tensor, a: Tensor, phi: Tensor) -> Layer1Terms:
         """Evaluate reconstruction, correlations and energy components."""
         x, a, phi, _, _, _ = self._prepare(x, a, phi)
@@ -713,12 +853,10 @@ class Layer1(nn.Module):
             _restore_batch(grad_phi, phi_unbatched),
         )
 
-    def basis_gradient_from_terms(self, terms: Layer1Terms) -> Tensor:
+    def _basis_gradient_from_terms(self, terms: Layer1Terms) -> Tensor:
         """Analytic gradient ``dE/dA`` with shape ``(M, N)``, complex.
 
-        This is the basis-gradient half of :meth:`basis_gradient`, exposed so
-        callers that already hold :class:`Layer1Terms` (for example one clip
-        of an inference batch) can reuse them.
+        This is the basis-gradient half of :meth:`basis_gradient`.
         """
         residual = terms.weighted_residual.reshape(-1, self.n_input_dims)
         coefficients = terms.coefficients.reshape(-1, self.n_features)
@@ -730,7 +868,7 @@ class Layer1(nn.Module):
     def basis_gradient(self, x: Tensor, a: Tensor, phi: Tensor) -> Tensor:
         """Analytic gradient ``dE/dA`` with shape ``(M, N)``, complex."""
         x, a, phi, _, _, _ = self._prepare(x, a, phi)
-        return self.basis_gradient_from_terms(self._terms(x, a, phi))
+        return self._basis_gradient_from_terms(self._terms(x, a, phi))
 
     # ------------------------------------------------------------------
     # Inference
@@ -918,6 +1056,97 @@ class Layer1(nn.Module):
             return a[0], phi[0]
         return a, phi
 
+    def infer_lbfgs_constant_amplitude(
+        self,
+        x: Tensor,
+        *,
+        n_iters: int = 100,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Infer shared video-level amplitudes with time-dependent phases via L-BFGS.
+
+        Each dictionary element has one amplitude ``a_{bi}`` shared across every
+        frame of video ``b``, while phase remains time-dependent ``phi_{bti}``.
+        Amplitudes are optimised in unconstrained Softplus space ``u`` of shape
+        ``(B, N)`` and broadcast across time during reconstruction. Sparsity is
+        applied once per shared amplitude on the unexpanded ``(B, N)`` tensor and
+        then multiplied by ``T`` so that the per-frame sparsity weight matches
+        the training energy (where ``a`` is expanded to ``(B, T, N)`` before the
+        penalty is summed). Returns amplitudes expanded to
+        ``(B, T, N)`` (identical across ``T``) for compatibility with existing
+        callers.
+        """
+        x, was_unbatched = _as_batched(x, "x")
+        self._validate_tensor(x, "x")
+        if x.shape[-1] != self.n_input_dims:
+            raise ValueError(
+                f"x has {x.shape[-1]} input dimensions, expected "
+                f"{self.n_input_dims}."
+            )
+
+        B, T, M = x.shape
+        N = self.n_features
+
+        # Frame-dependent initialisation, then aggregate amplitudes over time.
+        a_init, phi_init = self._initialise_coefficients(
+            x, self.config.infer_init, generator
+        )
+        a_init = a_init.mean(dim=1)  # (B, N)
+
+        # Inverse-Softplus on the unexpanded (B, N) amplitudes.
+        eps = 1e-6
+        a_safe = torch.clamp(a_init, min=eps)
+        u_init = a_safe + torch.log(-torch.expm1(-a_safe))  # softplus^{-1}(a_safe)
+        u_flat = u_init.reshape(-1).clone().detach().requires_grad_(True)
+        phi_flat = phi_init.reshape(-1).clone().detach().requires_grad_(True)
+
+        optimizer = torch.optim.LBFGS(
+            [u_flat, phi_flat],
+            max_iter=n_iters,
+            tolerance_grad=1e-7,
+            tolerance_change=1e-9,
+            line_search_fn="strong_wolfe",
+        )
+
+        def closure() -> Tensor:
+            optimizer.zero_grad()
+            a = nn.functional.softplus(u_flat).reshape(B, N)
+            phi = phi_flat.reshape(B, T, N)
+            a_expanded = a.unsqueeze(1).expand(B, T, N)
+            terms = self._terms(x, a_expanded, phi)
+
+            # Sparsity on unexpanded (B, N) amplitudes, multiplied by T so the
+            # per-frame sparsity weight matches training (where a_expanded is
+            # (B, T, N) and the penalty is summed over all B*T*N elements).
+            if self.config.sparse_prior == "cauchy":
+                e_sparse = (
+                    self.config.lambda_a
+                    * T
+                    * ops.cauchy_penalty(a, self.config.sigma_sp_a).sum()
+                )
+            else:
+                e_sparse = (
+                    self.config.lambda_a
+                    * T
+                    * ops.laplace_penalty(a, self.config.sigma_sp_a).sum()
+                )
+
+            energy = terms.e_recon + e_sparse + terms.e_phase
+            energy.backward()
+            return energy
+
+        optimizer.step(closure)
+
+        with torch.no_grad():
+            a = nn.functional.softplus(u_flat).reshape(B, N)
+            phi = phi_flat.reshape(B, T, N)
+            a_expanded = a.unsqueeze(1).expand(B, T, N)
+            phi = ops.wrap_phase(phi)
+
+        if was_unbatched:
+            return a_expanded[0], phi[0]
+        return a_expanded, phi
+
     def infer_lbfgs_complex(
         self,
         x: Tensor,
@@ -979,6 +1208,94 @@ class Layer1(nn.Module):
         if was_unbatched:
             return a[0], phi[0], z[0]
         return a, phi, z
+
+    def infer_lbfgs_fixed_winding(
+        self,
+        x: Tensor,
+        *,
+        n_iters: int = 100,
+        generator: torch.Generator | None = None,
+    ) -> Tensor:
+        """Infer fixed-winding complex coefficients ``c`` with L-BFGS.
+
+        Optimises the energy over unconstrained real and imaginary components
+        of ``c`` via autograd on :meth:`energy_fixed_winding`. ``c`` has shape
+        ``(B, N)``: one complex coefficient per video and basis function, with
+        constant amplitude and linearly evolving phase across frames imposed by
+        the fixed temporal templates. Returns the complex tensor ``c``.
+
+        The optimisation is convex in ``c`` for fixed ``A`` and fixed winding
+        assignments when the Laplace prior is used (quadratic reconstruction
+        plus ``l1``-style magnitude sparsity).
+        """
+        x, was_unbatched = _as_batched(x, "x")
+        self._validate_tensor(x, "x")
+        if x.shape[-1] != self.n_input_dims:
+            raise ValueError(
+                f"x has {x.shape[-1]} input dimensions, expected "
+                f"{self.n_input_dims}."
+            )
+
+        B, T, M = x.shape
+        N = self.n_features
+
+        # Initialise one complex coefficient per (video, basis function).
+        init = self.config.infer_init
+        if init == "correlation":
+            correlations = self._correlate(x.mean(dim=1))
+            c_init = 0.2 * torch.polar(correlations.abs(), torch.angle(correlations))
+        elif init == "random":
+            real = _randn(
+                (B, N),
+                generator=generator,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            imag = _randn(
+                (B, N),
+                generator=generator,
+                dtype=x.dtype,
+                device=x.device,
+            )
+            c_init = 0.2 * torch.complex(real, imag)
+        elif init == "zeros":
+            c_init = x.new_zeros((B, N))
+        else:
+            raise ValueError(
+                "init must be one of 'correlation', 'random' or 'zeros', "
+                f"got {init!r}."
+            )
+
+        c_real_flat = c_init.real.reshape(-1).clone().detach().requires_grad_(True)
+        c_imag_flat = c_init.imag.reshape(-1).clone().detach().requires_grad_(True)
+
+        optimizer = torch.optim.LBFGS(
+            [c_real_flat, c_imag_flat],
+            max_iter=n_iters,
+            tolerance_grad=1e-7,
+            tolerance_change=1e-9,
+            line_search_fn="strong_wolfe",
+        )
+
+        def closure() -> Tensor:
+            optimizer.zero_grad()
+            c = torch.complex(
+                c_real_flat.reshape(B, N), c_imag_flat.reshape(B, N)
+            )
+            energy = self.energy_fixed_winding(x, c)
+            energy.backward()
+            return energy
+
+        optimizer.step(closure)
+
+        with torch.no_grad():
+            c = torch.complex(
+                c_real_flat.reshape(B, N), c_imag_flat.reshape(B, N)
+            )
+
+        if was_unbatched:
+            return c[0]
+        return c
 
     def _initialise_coefficients_complex(
         self,
@@ -1113,4 +1430,4 @@ class Layer1(nn.Module):
         )
 
 
-__all__ = ["Layer1Config", "Layer1Terms", "Layer1"]
+__all__ = ["Layer1Config", "Layer1Terms", "Layer1", "load_layer1_basis"]

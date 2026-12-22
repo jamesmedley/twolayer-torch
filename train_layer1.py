@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 import config
+import utils
 from data import (
     BSD500ClipStream,
     BSD500CropMargins,
@@ -27,16 +28,18 @@ from data import (
     Layer1ClipStream,
     PrefetchStream,
     WhiteningParams,
+    circular_mask_operators,
+    detect_data_source,
     make_circular_mask,
-    bsd500_to_whitening_input,
     learn_whitening,
-    load_bsd500_npy_dir,
     load_raw_dataset,
+    NpyImageCollection,
+    NpyImageWhiteningInput,
     raster_discontinuity_mask,
     SlidingWindowStream,
     get_window_positions,
 )
-from models.layer1 import Layer1, Layer1Config
+from models.layer1 import Layer1, Layer1Config, fixed_winding_assignment
 from models import ops
 from models.ops import build_overlap_laplacian, winding_energy
 
@@ -202,6 +205,15 @@ def _parse_args() -> argparse.Namespace:
         f"(default {config.LAYER1_BETA_PHI}).",
     )
     parser.add_argument(
+        "--constant-amplitude",
+        action="store_true",
+        default=False,
+        help="Infer one shared amplitude per video (constant across frames) "
+        "with time-dependent phase, instead of per-frame amplitudes. Only "
+        "sparsity and phase-linearity penalties apply; amplitude consistency "
+        "penalties are disallowed in this mode.",
+    )
+    parser.add_argument(
         "--complex-winding",
         action="store_true",
         default=False,
@@ -209,6 +221,19 @@ def _parse_args() -> argparse.Namespace:
         "operating directly on complex coefficients. Runs independently of the "
         "amplitude-sparsity penalty, which is controlled by --lambda-a and "
         "--sparse-prior. Mutually exclusive with --phase-linearity, "
+        "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+        "and --sliding-window. Compatible with --circular-mask. Default off.",
+    )
+    parser.add_argument(
+        "--fixed-winding",
+        action="store_true",
+        default=False,
+        help="Use the fixed-winding constant-amplitude latent model: one "
+        "complex coefficient per video and basis function with a prescribed "
+        "fixed temporal winding number per basis function. The energy contains "
+        "only reconstruction error and amplitude sparsity; no winding, "
+        "slowness or phase-linearity penalties are applied. Mutually exclusive "
+        "with --complex-winding, --constant-amplitude, --phase-linearity, "
         "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
         "and --sliding-window. Compatible with --circular-mask. Default off.",
     )
@@ -287,7 +312,7 @@ def _parse_args() -> argparse.Namespace:
         "--save-every",
         type=int,
         default=config.LAYER1_SAVE_EVERY,
-        help="Save every N epochs; the final epoch is always saved.",
+        help="Save every N iterations; the final iteration is always saved.",
     )
     parser.add_argument(
         "--resume",
@@ -304,36 +329,9 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if name == "cuda" and not torch.cuda.is_available():
-        raise SystemExit(
-            "CUDA was requested but torch.cuda.is_available() is False."
-        )
-    return torch.device(name)
-
-
 def _load_basis(model: Layer1, path: str | Path) -> None:
     basis = torch.from_numpy(np.load(path)).to(model.A_real.device)
     model.set_basis_(basis)
-
-
-def _resolve_resume_path(path: Path) -> Path:
-    if not path.is_dir():
-        return path
-
-    state_path = path / "layer1_last.pt"
-    if state_path.exists():
-        return state_path
-
-    basis_path = path / "A.npy"
-    if basis_path.exists():
-        return basis_path
-
-    raise FileNotFoundError(
-        f"{path} contains neither layer1_last.pt nor A.npy."
-    )
 
 
 def _save_checkpoint(
@@ -346,13 +344,11 @@ def _save_checkpoint(
     layer_config: Layer1Config,
     whitening,
 ) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    basis = model.A.detach().cpu().numpy().reshape(
-        model.n_input_dims, 1, model.n_features
-    )
-    np.save(output_dir / "A.npy", basis.astype(np.complex64, copy=False))
-
+    basis_np = (
+        model.A.detach().cpu().numpy().reshape(
+            model.n_input_dims, 1, model.n_features
+        )
+    ).astype(np.complex64, copy=False)
     state = {
         "model_state": {
             key: value.detach().cpu()
@@ -365,13 +361,20 @@ def _save_checkpoint(
         "whitening_settings": np.asarray(whitening.settings),
         "n_input_dims": int(model.n_input_dims),
         "n_features": int(model.n_features),
+        "fixed_winding_k": fixed_winding_assignment(
+            model.n_features, layer_config.winding_K
+        ),
         "data_rng_state": data_rng.bit_generator.state,
         "torch_rng_state": torch.get_rng_state(),
     }
-    torch.save(state, output_dir / "layer1_last.pt")
-    np.save(
-        output_dir / "layer1_energy.npy",
-        np.asarray(energy_history, dtype=np.float64),
+    utils.save_checkpoint(
+        output_dir=output_dir,
+        basis_np=basis_np,
+        basis_filename="A.npy",
+        state=state,
+        state_filename="layer1_last.pt",
+        energy_history=energy_history,
+        energy_filename="layer1_energy.npy",
     )
 
 def main() -> None:
@@ -421,9 +424,36 @@ def main() -> None:
             "and --sliding-window; set only one amplitude/phase regularisation mode."
         )
 
+    if args.fixed_winding and (
+        args.complex_winding
+        or args.constant_amplitude
+        or args.phase_linearity
+        or args.all_pairs_amplitude_consistency
+        or args.spatial_amplitude_consistency
+        or args.sliding_window
+    ):
+        raise SystemExit(
+            "--fixed-winding is mutually exclusive with --complex-winding, "
+            "--constant-amplitude, --phase-linearity, "
+            "--all-pairs-amplitude-consistency, --spatial-amplitude-consistency "
+            "and --sliding-window; set only one energy/latent formulation."
+        )
+
+    if args.constant_amplitude and (
+        args.all_pairs_amplitude_consistency
+        or args.spatial_amplitude_consistency
+    ):
+        raise SystemExit(
+            "--constant-amplitude is mutually exclusive with "
+            "--all-pairs-amplitude-consistency and "
+            "--spatial-amplitude-consistency; "
+            "shared video-level amplitudes are incompatible with "
+            "within-video amplitude consistency penalties."
+        )
+
     torch.manual_seed(args.seed)
     data_rng = np.random.default_rng(args.seed)
-    device = _resolve_device(args.device)
+    device = utils.resolve_device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Device: {device}")
@@ -433,18 +463,13 @@ def main() -> None:
     # Auto-detect data source: BSD500 npy stills (rotation at sampling time)
     # vs natural-movies chunk binaries (pre-baked video).
     data_root = Path(args.data_root)
-    npy_files = sorted(data_root.glob("*.npy"))
-    chunk_dir = data_root / "vid075-chunks"
-    has_chunks = chunk_dir.is_dir() and any(
-        p.is_file() for p in chunk_dir.iterdir()
-    )
+    use_bsd500, npy_files, has_chunks = detect_data_source(args.data_root)
 
-    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    # Circular mask operators (BSD500 only); None for the natural-movies path.
     w_mask = None
     b_mask = None
-    mask_sum = 1.0
 
-    if args.gaussian_noise or (npy_files and not has_chunks):
+    if args.gaussian_noise or use_bsd500:
         # BSD500 stills: rotation applied at sampling time via BSD500ClipStream.
         if args.gaussian_noise:
             print(
@@ -459,9 +484,12 @@ def main() -> None:
                 )
             ).astype(np.float32)
         else:
-            print(f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images).")
-            images = load_bsd500_npy_dir(data_root)
-        raw = bsd500_to_whitening_input(images)
+            print(
+                f"Detected {len(npy_files)} npy stills in {data_root} "
+                "(lazy, memory-mapped loading)."
+            )
+            images = NpyImageCollection(data_root)
+        raw = NpyImageWhiteningInput(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -492,21 +520,11 @@ def main() -> None:
         b_mask = None
         enlarged_patch_size = args.enlarged_patch_size
         if args.circular_mask:
-            m_flat = mask_np.reshape(-1).astype(np.float64)
             if enlarged_patch_size is None:
                 enlarged_patch_size = (
                     args.patch_size + config.LAYER1_MASK_PADDING
                 )
-            m_t = torch.from_numpy(m_flat).to(
-                device=whitening.image_mean.device,
-                dtype=whitening.image_mean.dtype,
-            )
-            D = whitening.dewhiten_matrix  # (P^2, M)
-            W = whitening.whiten_matrix    # (M, P^2)
-            # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
-            w_mask = (D.T * m_t[None, :]) @ W.T
-            # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
-            b_mask = (W * m_t[None, :]) @ D
+            w_mask, b_mask = circular_mask_operators(mask_np, whitening)
 
         if args.sliding_window:
             stream = SlidingWindowStream(
@@ -579,6 +597,7 @@ def main() -> None:
         phase_linearity=args.phase_linearity,
         beta_phi=args.beta_phi,
         complex_winding=args.complex_winding,
+        fixed_winding=args.fixed_winding,
         lambda_winding=args.lambda_winding,
         lambda_a=args.lambda_a,
         sparse_prior=args.sparse_prior,
@@ -591,7 +610,6 @@ def main() -> None:
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
         w_mask=w_mask,
-        mask_sum=mask_sum,
     ).to(device)
 
     # Sliding-window adjacent-frame slowness: mask the 32 raster-scan
@@ -636,7 +654,9 @@ def main() -> None:
         print(f"Initialised basis from {args.init_a}")
 
     if args.resume is not None:
-        resume_path = _resolve_resume_path(args.resume)
+        resume_path = utils.resolve_resume_path(
+            args.resume, "layer1_last.pt", "A.npy"
+        )
         if resume_path.suffix.lower() == ".npy":
             _load_basis(model, resume_path)
             print(f"Initialised basis from {resume_path}")
@@ -701,6 +721,11 @@ def main() -> None:
             f"Amplitude consistency mode: pixel-overlap-weighted spatial, "
             f"lambda_spatial={args.lambda_spatial}."
         )
+    elif args.constant_amplitude:
+        print(
+            "Constant-amplitude mode: shared per-video amplitude, "
+            "sparsity + phase-linearity only (no amplitude slowness)."
+        )
     elif args.sliding_window:
         print(
             f"Amplitude slowness mode: adjacent-frame penalty on sliding "
@@ -710,6 +735,12 @@ def main() -> None:
     elif args.complex_winding:
         # Message printed below; skip the default slowness line.
         pass
+    elif args.fixed_winding:
+        print(
+            "Fixed-winding mode: one complex coefficient per video and basis "
+            "function, fixed temporal winding, reconstruction + amplitude "
+            "sparsity only."
+        )
     else:
         print(f"Amplitude slowness mode: adjacent-frame penalty, beta_a={config.LAYER1_BETA_A}.")
 
@@ -724,10 +755,22 @@ def main() -> None:
             f"K={config.LAYER1_WINDING_K}."
         )
 
+    if args.fixed_winding:
+        k = fixed_winding_assignment(model.n_features, config.LAYER1_WINDING_K)
+        counts = {int(k_val): int((np.array(k) == k_val).sum()) for k_val in config.LAYER1_WINDING_K}
+        print(
+            f"Fixed-winding energy: enabled, lambda_a={args.lambda_a}, "
+            f"sparse_prior={args.sparse_prior}, sigma={config.LAYER1_SIGMA_SP_A}."
+        )
+        print(
+            f"Fixed-winding assignment: N={model.n_features}, K={len(config.LAYER1_WINDING_K)}, "
+            f"per-k counts={counts}."
+        )
+
     if args.circular_mask:
         print(
             f"Circular mask: radius={args.mask_radius}px, "
-            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+            f"enlarged_patch={enlarged_patch_size}."
         )
 
     start_time = time.perf_counter()
@@ -789,6 +832,18 @@ def main() -> None:
             a, phi, z = model.infer_lbfgs_complex(
                 x, n_iters=args.infer_iters
             )
+        elif layer_config.fixed_winding:
+            c = model.infer_lbfgs_fixed_winding(
+                x, n_iters=args.infer_iters
+            )
+            z = model._generate_z(c, T)
+            a = c.abs()
+            phi = torch.angle(c)
+        elif args.constant_amplitude:
+            a, phi = model.infer_lbfgs_constant_amplitude(
+                x, n_iters=args.infer_iters
+            )
+            z = None
         else:
             a, phi = model.infer_lbfgs(x, n_iters=args.infer_iters)
             z = None
@@ -842,6 +897,45 @@ def main() -> None:
                     + layer_config.lambda_winding * e_wind_raw_per_clip
                     + layer_config.lambda_a * e_sparse_raw_per_clip
                 )
+            elif layer_config.fixed_winding:
+                terms = model._terms_fixed_winding(x, c)
+                # per-clip reconstruction energy
+                if model.w_mask is not None:
+                    masked_residual = terms.residual @ model.w_mask
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * masked_residual).sum(
+                            dim=(1, 2)
+                        )
+                        / T
+                    )
+                else:
+                    e_recon_per_clip = (
+                        0.5
+                        * (terms.weighted_residual * terms.residual).sum(
+                            dim=(1, 2)
+                        )
+                        / T
+                    )
+                # per-clip amplitude sparsity on |c|, raw (unweighted). One
+                # coefficient per video; the energy scales by T so the
+                # per-clip-frame value equals the per-video sum over j.
+                if layer_config.sparse_prior == "cauchy":
+                    sparse_pen = ops.cauchy_penalty(
+                        c.abs(), layer_config.sigma_sp_a
+                    )
+                else:
+                    sparse_pen = ops.laplace_penalty(
+                        c.abs(), layer_config.sigma_sp_a
+                    )
+                e_sparse_raw_per_clip = sparse_pen.sum(dim=1)
+                e_sparse_per_clip = e_sparse_raw_per_clip
+                e_amplitude_per_clip = x.new_zeros(n_in_batch)
+                e_phase_per_clip = x.new_zeros(n_in_batch)
+                e_total_per_clip = (
+                    e_recon_per_clip
+                    + layer_config.lambda_a * e_sparse_raw_per_clip
+                )
             else:
                 terms = model.terms(x, a, phi)
                 e_recon_per_clip = (
@@ -869,11 +963,9 @@ def main() -> None:
                     )
                 elif layer_config.spatial_amplitude_consistency:
                     A = a.transpose(1, 2)
-                    lap_t = torch.as_tensor(
-                        model.spatial_laplacian, dtype=a.dtype, device=a.device
-                    )
                     e_amplitude_per_clip = (
-                        (A * (A @ lap_t.t())).sum(dim=(1, 2)) / T
+                        (A * (A @ model.spatial_laplacian.t())).sum(dim=(1, 2))
+                        / T
                     )
                 else:
                     if model.temporal_mask is not None:
@@ -942,6 +1034,8 @@ def main() -> None:
         # is computed (no parity correction needed).
         with torch.no_grad():
             if layer_config.complex_winding:
+                grad_A = model.basis_gradient_from_z(x, z)
+            elif layer_config.fixed_winding:
                 grad_A = model.basis_gradient_from_z(x, z)
             else:
                 grad_A = model.basis_gradient(x, a, phi)

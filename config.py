@@ -47,14 +47,13 @@ LAYER1_BETA_PHI = 100.0                # phase-linearity weight (gated by --phas
 
 LAYER1_SPARSE_PRIOR = "laplace"       # amplitude sparsity prior: "cauchy" (default) or "laplace"
 
-LAYER1_LAMBDA_INV = 100000.0          # all-pairs amplitude consistency weight
+LAYER1_LAMBDA_INV = 50000.0          # all-pairs amplitude consistency weight
 # the bigger this is the more consistent amplitudes become ... if we know form should be constant we can set this to a large value, sparsity is unaffected. 
 LAYER1_LAMBDA_SPATIAL = 100000.0        # pixel-overlap-weighted spatial amplitude consistency weight
 # Neutral starting weight; the overlap normalisation makes the penalty a weighted
 # average amplitude disagreement, so this scale is comparable to beta_a. Tune per objective.
 
-LAYER1_SIGMA_SP_A = 1              # Cauchy/Laplace sparsity scale for amplitude sparsity
-LAYER1_A_THRESH = math.exp(-4)       # amplitude threshold for log-amplitude
+LAYER1_SIGMA_SP_A = 1             # Cauchy/Laplace sparsity scale for amplitude sparsity
 LAYER1_SWAP_REAL_IMAG = True         # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
 LAYER1_EPS = 1e-12
 
@@ -62,8 +61,13 @@ LAYER1_EPS = 1e-12
 # Layer 1: complex winding prior (optional, runs alongside amplitude sparsity)
 # ---------------------------------------------------------------------------
 LAYER1_COMPLEX_WINDING = False       # enable the complex winding energy (off by default)
-LAYER1_LAMBDA_WINDING = 300.0          # weight for the normalised winding prior relative to reconstruction
-LAYER1_WINDING_K = tuple(range(-15, 16)) # candidate winding numbers: complete revolutions per cyclic video
+LAYER1_LAMBDA_WINDING = 400.0          # weight for the normalised winding prior relative to reconstruction
+LAYER1_WINDING_K = tuple(range(0, 16)) # candidate winding numbers: complete revolutions per cyclic video
+
+# ---------------------------------------------------------------------------
+# Layer 1: fixed winding (fixed temporal phase gradient per basis function)
+# ---------------------------------------------------------------------------
+LAYER1_FIXED_WINDING = False           # enable the fixed-winding constant-amplitude latent model (off by default)
 
 # ---------------------------------------------------------------------------
 # Layer 1 inference

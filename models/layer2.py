@@ -116,6 +116,35 @@ class Layer2:
     # ------------------------------------------------------------------
     # Forward / inference
     # ------------------------------------------------------------------
+    @staticmethod
+    def phi_dot_and_active_mask(
+        a: Tensor, phi: Tensor, motion_a_thresh: float
+    ) -> tuple[Tensor, Tensor]:
+        """Wrapped phase differences ``phi_dot`` and activity mask ``active``.
+
+        ``phi_dot`` is ``phi[0]`` followed by wrapped first differences. ``active``
+        is False at the first time step and True elsewhere only when both
+        consecutive amplitudes exceed ``motion_a_thresh``.
+        """
+        phi_dot = torch.cat(
+            (
+                phi.narrow(-2, 0, 1),
+                ops.wrap_phase(
+                    phi.narrow(-2, 1, phi.size(-2) - 1)
+                    - phi.narrow(-2, 0, phi.size(-2) - 1)
+                ),
+            ),
+            dim=-2,
+        )
+        # First time step inactive; elsewhere both consecutive amplitudes
+        # must exceed the threshold.
+        base = (a[..., 1:, :] > motion_a_thresh) & (
+            a[..., :-1, :] > motion_a_thresh
+        )
+        zeros = a.new_zeros((*a.shape[:-2], 1, a.shape[-1]), dtype=torch.bool)
+        active = torch.cat((zeros, base), dim=-2).to(phi_dot.dtype)
+        return phi_dot, active
+
     def infer(
         self,
         a: Tensor,
@@ -149,23 +178,9 @@ class Layer2:
             else form_iters,
         )
 
-        phi_dot = torch.cat(
-            (
-                phi.narrow(-2, 0, 1),
-                ops.wrap_phase(
-                    phi.narrow(-2, 1, phi.size(-2) - 1)
-                    - phi.narrow(-2, 0, phi.size(-2) - 1)
-                ),
-            ),
-            dim=-2,
+        phi_dot, active = self.phi_dot_and_active_mask(
+            a, phi, self.motion.config.motion_a_thresh
         )
-        # First time step inactive; elsewhere both consecutive amplitudes
-        # must exceed the threshold.
-        base = (a[..., 1:, :] > self.motion.config.motion_a_thresh) & (
-            a[..., :-1, :] > self.motion.config.motion_a_thresh
-        )
-        zeros = a.new_zeros((*a.shape[:-2], 1, a.shape[-1]), dtype=torch.bool)
-        active = torch.cat((zeros, base), dim=-2).to(phi_dot.dtype)
 
         w = self.motion.infer_lbfgs(
             phi_dot,

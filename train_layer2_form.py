@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 import config
+import utils
 from data import (
     BSD500ClipStream,
     BSD500CropMargins,
@@ -31,14 +32,17 @@ from data import (
     Layer1ClipStream,
     PrefetchStream,
     WhiteningParams,
-    bsd500_to_whitening_input,
+    images_to_whitening_input,
+    circular_mask_operators,
+    detect_data_source,
     learn_whitening,
-    load_bsd500_npy_dir,
+    load_npy_dir,
     load_raw_dataset,
     make_circular_mask,
 )
-from models.layer1 import Layer1, Layer1Config
+from models.layer1 import Layer1, Layer1Config, load_layer1_basis
 from models.form_model import FormConfig, FormModel
+from models.layer2 import Layer2
 from models import ops
 
 
@@ -211,38 +215,9 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if name == "cuda" and not torch.cuda.is_available():
-        raise SystemExit(
-            "CUDA was requested but torch.cuda.is_available() is False."
-        )
-    return torch.device(name)
-
-
-def _load_layer1_basis(model: Layer1, path: str | Path) -> None:
-    basis = torch.from_numpy(np.load(path)).to(model.A_real.device)
-    model.set_basis_(basis)
-
-
 def _load_form_basis(model: FormModel, path: str | Path) -> None:
     basis = torch.from_numpy(np.load(path)).to(model.B.device)
     model.set_basis_(basis)
-
-
-def _resolve_resume_path(path: Path) -> Path:
-    if not path.is_dir():
-        return path
-    state_path = path / "layer2_form_last.pt"
-    if state_path.exists():
-        return state_path
-    basis_path = path / "B.npy"
-    if basis_path.exists():
-        return basis_path
-    raise FileNotFoundError(
-        f"{path} contains neither layer2_form_last.pt nor B.npy."
-    )
 
 
 def _to_numpy(value) -> np.ndarray | None:
@@ -265,13 +240,11 @@ def _save_checkpoint(
     loga_means: np.ndarray | None,
     loga_factors: np.ndarray | None,
 ) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    basis = model.B.detach().cpu().numpy().reshape(
-        model.n_input_dims, model.n_features
-    )
-    np.save(output_dir / "B.npy", basis.astype(np.float32, copy=False))
-
+    basis_np = (
+        model.B.detach().cpu().numpy().reshape(
+            model.n_input_dims, model.n_features
+        )
+    ).astype(np.float32, copy=False)
     state = {
         "model_state": {
             key: value.detach().cpu()
@@ -292,10 +265,14 @@ def _save_checkpoint(
         "data_rng_state": data_rng.bit_generator.state,
         "torch_rng_state": torch.get_rng_state(),
     }
-    torch.save(state, output_dir / "layer2_form_last.pt")
-    np.save(
-        output_dir / "layer2_form_energy.npy",
-        np.asarray(energy_history, dtype=np.float64),
+    utils.save_checkpoint(
+        output_dir=output_dir,
+        basis_np=basis_np,
+        basis_filename="B.npy",
+        state=state,
+        state_filename="layer2_form_last.pt",
+        energy_history=energy_history,
+        energy_filename="layer2_form_energy.npy",
     )
 
 
@@ -349,7 +326,7 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     data_rng = np.random.default_rng(args.seed)
-    device = _resolve_device(args.device)
+    device = utils.resolve_device(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Device: {device}")
@@ -358,18 +335,12 @@ def main() -> None:
 
     # ---- Data source: BSD500 stills (.npy) vs natural-movie chunks -------
     data_root = Path(args.data_root)
-    npy_files = sorted(data_root.glob("*.npy"))
-    chunk_dir = data_root / "vid075-chunks"
-    has_chunks = chunk_dir.is_dir() and any(
-        p.is_file() for p in chunk_dir.iterdir()
-    )
-    use_bsd500 = bool(npy_files and not has_chunks)
+    use_bsd500, npy_files, has_chunks = detect_data_source(args.data_root)
 
-    # Circular mask operators (BSD500 only); None/1.0 for the natural-movies path.
+    # Circular mask operators (BSD500 only); None for the natural-movies path.
     w_mask = None
     b_mask = None
     mask_np = None
-    mask_sum = 1.0
     enlarged_patch_size = args.enlarged_patch_size
 
     if use_bsd500:
@@ -377,8 +348,8 @@ def main() -> None:
         print(
             f"Detected BSD500 npy stills in {data_root} ({len(npy_files)} images)."
         )
-        images = load_bsd500_npy_dir(data_root)
-        raw = bsd500_to_whitening_input(images)
+        images = load_npy_dir(data_root)
+        raw = images_to_whitening_input(images)
         margins = BSD500CropMargins(
             top=config.CROP_MARGIN_TOP,
             left=config.CROP_MARGIN_LR,
@@ -434,21 +405,11 @@ def main() -> None:
 
     # Build whitening-space mask operators for the circular mask.
     if args.circular_mask and use_bsd500:
-        m_flat = mask_np.reshape(-1).astype(np.float64)
         if enlarged_patch_size is None:
             enlarged_patch_size = (
                 args.patch_size + config.LAYER1_MASK_PADDING
             )
-        m_t = torch.from_numpy(m_flat).to(
-            device=whitening.image_mean.device,
-            dtype=whitening.image_mean.dtype,
-        )
-        D = whitening.dewhiten_matrix  # (P^2, M)
-        W = whitening.whiten_matrix    # (M, P^2)
-        # w_mask = D^T @ diag(m) @ W^T  -> masked residual in whitened space
-        w_mask = (D.T * m_t[None, :]) @ W.T
-        # b_mask = W @ diag(m) @ D      -> constrain basis in whitened space
-        b_mask = (W * m_t[None, :]) @ D
+        w_mask, b_mask = circular_mask_operators(mask_np, whitening)
 
     # ---- Frozen layer-1 model -------------------------------------
     layer_config = Layer1Config()
@@ -459,12 +420,13 @@ def main() -> None:
         dtype=torch.float32,
         generator=torch.Generator().manual_seed(args.seed),
         w_mask=w_mask,
-        mask_sum=mask_sum,
     ).to(device)
 
     resume_basis = None
     if args.resume is not None:
-        resume_path = _resolve_resume_path(args.resume)
+        resume_path = utils.resolve_resume_path(
+            args.resume, "layer2_form_last.pt", "B.npy"
+        )
         if resume_path.suffix.lower() == ".npy":
             resume_basis = resume_path
         else:
@@ -487,7 +449,7 @@ def main() -> None:
     # Layer-1 basis A is required; load A.npy if available in output dir.
     a_path = args.output_dir / "A.npy"
     if a_path.exists():
-        _load_layer1_basis(layer1, a_path)
+        load_layer1_basis(layer1, a_path)
         print(f"Loaded layer-1 basis from {a_path}")
         if args.circular_mask and b_mask is not None:
             layer1.constrain_basis_with_mask_(b_mask)
@@ -575,7 +537,7 @@ def main() -> None:
 
     if args.resume is not None and args.resume.suffix.lower() != ".npy":
         state = torch.load(
-            _resolve_resume_path(args.resume),
+            utils.resolve_resume_path(args.resume, "layer2_form_last.pt", "B.npy"),
             map_location="cpu",
             weights_only=False,
         )
@@ -651,7 +613,7 @@ def main() -> None:
     if args.circular_mask:
         print(
             f"Circular mask: radius={args.mask_radius}px, "
-            f"enlarged_patch={enlarged_patch_size}, mask_sum={mask_sum:.1f}."
+            f"enlarged_patch={enlarged_patch_size}."
         )
 
     start_time = time.perf_counter()
@@ -675,8 +637,6 @@ def main() -> None:
                 a, phi = layer1.infer_lbfgs(x, n_iters=args.layer1_infer_iters)
 
             # Standardised log-amplitude.
-            from models.layer2 import Layer2
-
             loga = Layer2.loga_from_a(
                 a,
                 config.LAYER2_A_THRESH,

@@ -31,15 +31,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import config
+import utils
 from analysis.analyse import (
     find_whitening_path,
     load_basis,
     load_whitening,
     make_model,
-    resolve_device,
     save_figure,
 )
-from data.bsd500_io import load_bsd500_npy_dir
+from data.image_io import load_npy_dir
 from data.bsd500_video import (
     BSD500CropMargins,
     make_circular_mask,
@@ -279,7 +279,7 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)
 
-    device = resolve_device(args.device)
+    device = utils.resolve_device(args.device)
     whitening_path = find_whitening_path(checkpoints, args.whitening)
     whitening = load_whitening(whitening_path).to(device)
     basis = load_basis(basis_path, whitening.M).to(device)
@@ -292,11 +292,11 @@ def main() -> None:
     n_features = int(basis.shape[1])
 
     try:
-        images = load_bsd500_npy_dir(args.bsd500_root)
+        images = load_npy_dir(args.bsd500_root)
     except FileNotFoundError as exc:
         raise SystemExit(
             f"BSD500 npy stills not found: {exc}. Run "
-            f"`scripts/convert_bsd500.py` to generate them first."
+            f"`scripts/convert_images.py` to generate them first."
         )
 
     mask = None

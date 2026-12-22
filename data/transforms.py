@@ -178,7 +178,9 @@ def learn_whitening(
     if patches_per_crop is None:
         patches_per_crop = config.WHITENING_PATCHES_PER_CROP
 
-    raw = np.asarray(raw)
+    raw = np.asarray(raw) if not (
+        hasattr(raw, "shape") and hasattr(raw, "__getitem__")
+    ) else raw
     if raw.ndim != 4:
         raise ValueError(
             f"raw must have shape (n_chunks, T, H, W), got {raw.shape}."
@@ -296,3 +298,30 @@ def learn_whitening(
         I_noise_vars=I_noise_vars.float(),
         settings=params.settings(patch_size, num_patches),
     )
+
+
+def circular_mask_operators(
+    mask_np: np.ndarray, whitening: Whitening
+) -> tuple[Tensor, Tensor]:
+    """Build whitening-space mask operators for a circular spatial mask.
+
+    ``mask_np`` is a boolean/float ``(P, P)`` mask with 1 for kept pixels and
+    0 for excluded pixels. Returns ``(w_mask, b_mask)``:
+
+    * ``w_mask = D^T @ diag(m) @ W^T`` — masked reconstruction residual in
+      whitened space, applied to ``(M,)`` vectors.
+    * ``b_mask = W @ diag(m) @ D`` — projects a whitened basis vector back to
+      pixel space under the mask, applied to ``(M,)`` vectors.
+
+    Both operators live on ``whitening.image_mean``'s device/dtype.
+    """
+    m_flat = mask_np.reshape(-1).astype(np.float64)
+    m_t = torch.from_numpy(m_flat).to(
+        device=whitening.image_mean.device,
+        dtype=whitening.image_mean.dtype,
+    )
+    D = whitening.dewhiten_matrix  # (P^2, M)
+    W = whitening.whiten_matrix    # (M, P^2)
+    w_mask = (D.T * m_t[None, :]) @ W.T
+    b_mask = (W * m_t[None, :]) @ D
+    return w_mask, b_mask

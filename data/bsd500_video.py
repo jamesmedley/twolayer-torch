@@ -48,7 +48,7 @@ from torch import Tensor
 
 import config
 from . import transforms as _transforms
-from .bsd500_io import images_to_array
+from .image_io import NpyImageCollection
 
 
 @dataclass(frozen=True)
@@ -149,7 +149,7 @@ def make_circular_mask(patch_size: int, radius: float) -> np.ndarray:
 
 
 def sample_bsd500_clips(
-    images: np.ndarray,
+    images: np.ndarray | NpyImageCollection,
     n_clips: int,
     clip_length: int,
     patch_size: int,
@@ -159,7 +159,8 @@ def sample_bsd500_clips(
     enlarged_patch_size: int | None = None,
     mask: np.ndarray | None = None,
     supersample_factor: int = config.BSD500_SUPER_SAMPLE_FACTOR,
-) -> np.ndarray:
+    device: torch.device | str | None = None,
+) -> np.ndarray | Tensor:
     """Sample random synthetic video clips ``(n_clips, T, P, P)`` from stills.
 
     Rotation happens at sampling time. Each clip picks one still and a random
@@ -193,10 +194,8 @@ def sample_bsd500_clips(
     """
     if margins is None:
         margins = BSD500CropMargins()
-    use_torch = isinstance(images, torch.Tensor) and images.is_cuda
-    if use_torch:
-        images = images.to(dtype=torch.float32)
-    else:
+    use_torch = device is not None and torch.device(device).type == "cuda"
+    if not isinstance(images, NpyImageCollection):
         images = np.asarray(images, dtype=np.float32)
     if images.ndim != 3:
         raise ValueError(f"images must have shape (N, H, W), got {images.shape}.")
@@ -250,16 +249,23 @@ def sample_bsd500_clips(
         size=n_clips,
     )
 
+    # Gather only the selected stills into one (n_clips, H, W) array. For a lazy
+    # collection this memory-maps and loads just the touched pages; for an eager
+    # ndarray it is the same fancy indexing as before.
+    if hasattr(images, "load_batch"):
+        batch_images = images.load_batch(img_idx)
+    else:
+        batch_images = images[img_idx]
+
     # Fixed rotation: full 360 degrees clockwise over the clip.
     # step_deg is degrees per frame = 360 / clip_length, constant per clip.
     step_deg = np.full(n_clips, 360.0 / clip_length, dtype=np.float64)
 
     if use_torch:
-        device = images.device
-        img_idx_t = torch.from_numpy(img_idx).to(device)
+        step_deg_t = torch.from_numpy(step_deg).to(device)
         y0_t = torch.from_numpy(y0).to(device)
         x0_t = torch.from_numpy(x0).to(device)
-        step_deg_t = torch.from_numpy(step_deg).to(device)
+        batch_images_t = torch.from_numpy(batch_images).to(device)
 
         half = (effective_patch_size - 1) / 2.0
         dy = torch.arange(
@@ -285,44 +291,86 @@ def sample_bsd500_clips(
             + 0.5
         ) / supersample_factor - 0.5
         dj, dk = torch.meshgrid(delta, delta, indexing="ij")
+
+        # Small per-patch offset templates (E, E, S, S) - shared across all clips.
         dyy_exp = dyy[..., None, None] + dj[None, None, :, :]
         dxx_exp = dxx[..., None, None] + dk[None, None, :, :]
-        c_dyy = c[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
-        s_dxx = s[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
-        c_dxx = c[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
-        s_dyy = s[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
 
         eff = effective_patch_size
-        clips = torch.empty(
-            (n_clips, clip_length, patch_size, patch_size),
-            dtype=torch.float32,
-            device=device,
-        )
-        for i in range(n_clips):
-            img = images[int(img_idx[i])]
-            oy = int(y0[i])
-            ox = int(x0[i])
-            d = 1.0
-            off_y = c_dyy[i] + d * s_dxx[i]
-            off_x = c_dxx[i] - d * s_dyy[i]
-            src_y = oy + half + off_y
-            src_x = ox + half + off_x
-            T_dim = src_y.shape[0]
-            E_dim = src_y.shape[1]
+        d = 1.0
+        chunk_size = 8
+        rotated_chunks = []
+        for chunk_start in range(0, n_clips, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, n_clips)
+            chunk_n = chunk_end - chunk_start
+
+            # Per-clip cos/sin for this chunk: (chunk_n, T, 1, 1)
+            c_chunk = c[chunk_start:chunk_end]
+            s_chunk = s[chunk_start:chunk_end]
+
+            # Broadcast cos/sin over the patch/supersample grid:
+            # (chunk_n, T, E, E, S, S) - big, but bounded by chunk_size.
+            c_dyy = c_chunk[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
+            s_dxx = s_chunk[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+            c_dxx = c_chunk[:, :, None, None] * dxx_exp[None, None, :, :, :, :]
+            s_dyy = s_chunk[:, :, None, None] * dyy_exp[None, None, :, :, :, :]
+
+            off_y = c_dyy + d * s_dxx  # (chunk_n, T, E, E, S, S)
+            off_x = c_dxx - d * s_dyy  # (chunk_n, T, E, E, S, S)
+
+            src_y = (
+                y0_t[chunk_start:chunk_end][:, None, None, None, None, None]
+                + half
+                + off_y
+            )  # (chunk_n, T, E, E, S, S)
+            src_x = (
+                x0_t[chunk_start:chunk_end][:, None, None, None, None, None]
+                + half
+                + off_x
+            )  # (chunk_n, T, E, E, S, S)
+
+            T_dim = src_y.shape[1]
+            E_dim = src_y.shape[2]
             S_dim = supersample_factor
-            src_y_flat = src_y.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
-            src_x_flat = src_x.reshape(T_dim, E_dim * S_dim, E_dim * S_dim)
-            rotated = _bicubic_sample_torch(img, src_y_flat, src_x_flat)
-            rotated = rotated.reshape(
-                T_dim, E_dim, E_dim, S_dim, S_dim
-            ).mean(dim=(-1, -2))
+            src_y_flat = src_y.reshape(chunk_n, T_dim, E_dim * S_dim, E_dim * S_dim)
+            src_x_flat = src_x.reshape(chunk_n, T_dim, E_dim * S_dim, E_dim * S_dim)
+
+            src_y_flat = src_y_flat.reshape(chunk_n * T_dim, E_dim * S_dim, E_dim * S_dim)
+            src_x_flat = src_x_flat.reshape(chunk_n * T_dim, E_dim * S_dim, E_dim * S_dim)
+
+            grid_y = (2.0 * src_y_flat / (height - 1) - 1.0)  # (chunk_n*T, E*S, E*S)
+            grid_x = (2.0 * src_x_flat / (width - 1) - 1.0)  # (chunk_n*T, E*S, E*S)
+            grid = torch.stack((grid_x, grid_y), dim=-1).to(torch.float32)  # (chunk_n*T, E*S, E*S, 2)
+
+            images_batched = (
+                batch_images_t[chunk_start:chunk_end]
+                .unsqueeze(1)
+                .expand(-1, T_dim, -1, -1)
+                .reshape(chunk_n * T_dim, 1, height, width)
+            )
+
+            out = F.grid_sample(
+                images_batched,
+                grid,
+                mode="bicubic",
+                padding_mode="border",
+                align_corners=True,
+            )
+            rotated = (
+                out[:, 0]
+                .reshape(chunk_n, T_dim, E_dim, E_dim, S_dim, S_dim)
+                .mean(dim=(-1, -2))
+            )  # (chunk_n, T, E, E)
+
             if eff > patch_size:
                 start = (eff - patch_size) // 2
                 rotated = rotated[
-                    :, start : start + patch_size, start : start + patch_size
+                    :, :, start : start + patch_size, start : start + patch_size
                 ]
-            clips[i] = rotated
-        return clips
+
+            rotated_chunks.append(rotated)
+
+        return torch.cat(rotated_chunks, dim=0)
 
     # Patch-local destination coords relative to the patch centre.
     half = (effective_patch_size - 1) / 2.0
@@ -348,7 +396,7 @@ def sample_bsd500_clips(
 
     eff = effective_patch_size
     # Batched computation across all clips
-    batch_images = images[img_idx]  # (n_clips, H, W)
+    # batch_images was gathered above (lazy or eager).
 
     d = 1.0
     off_y = c_dyy + d * s_dxx  # (n_clips, T, E, E, S, S)
@@ -421,16 +469,16 @@ class BSD500ClipStream:
         supersample_factor: int = config.BSD500_SUPER_SAMPLE_FACTOR,
     ) -> None:
         if isinstance(images, (str, Path)):
-            images = images_to_array(images, size=image_size)
-        images = np.asarray(images, dtype=np.float32)
-        if images.ndim != 3:
-            raise ValueError(
-                f"images must have shape (N, H, W), got {images.shape}."
-            )
+            # Lazy, memory-mapped access: nothing is loaded into RAM or GPU yet.
+            images = NpyImageCollection(images)
+        if not isinstance(images, NpyImageCollection):
+            images = np.asarray(images, dtype=np.float32)
+            if images.ndim != 3:
+                raise ValueError(
+                    f"images must have shape (N, H, W), got {images.shape}."
+                )
         self.images = images
-        device = whitening.image_mean.device
-        if device.type == "cuda":
-            self.images = torch.from_numpy(images).to(device)
+        self.device = whitening.image_mean.device
         self.whitening = whitening
         self.clip_length = int(clip_length)
         self.patch_size = int(
@@ -470,6 +518,7 @@ class BSD500ClipStream:
             enlarged_patch_size=self.enlarged_patch_size,
             mask=self.mask,
             supersample_factor=self.supersample_factor,
+            device=self.device,
         )
 
     def sample_batch(self, n_clips: int | None = None) -> Tensor:
