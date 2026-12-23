@@ -286,6 +286,7 @@ def main() -> None:
     print(f"Device: {device}")
     print(f"Data root: {args.data_root}")
     print(f"Output directory: {args.output_dir}")
+    utils.save_config_snapshot(args.output_dir, config)
 
     # ---- Data source: BSD500 stills (.npy) vs natural-movie chunks -------
     data_root = Path(args.data_root)

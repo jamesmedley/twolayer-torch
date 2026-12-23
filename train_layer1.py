@@ -439,6 +439,7 @@ def main() -> None:
     print(f"Device: {device}")
     print(f"Data root: {args.data_root}")
     print(f"Output directory: {args.output_dir}")
+    utils.save_config_snapshot(args.output_dir, config)
 
     # Auto-detect data source: BSD500 npy stills (rotation at sampling time)
     # vs natural-movies chunk binaries (pre-baked video).
@@ -532,7 +533,7 @@ def main() -> None:
                 mask=mask_np,
             )
     elif has_chunks:
-        # Natural-movies chunks: pre-baked video, rotation already baked in.
+        chunk_dir = data_root / "vid075-chunks"
         print(f"Detected natural-movie chunks in {chunk_dir}.")
         raw = load_raw_dataset(args.data_root, n_chunks=args.n_chunks)
         margins = CropMargins(

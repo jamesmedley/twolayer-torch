@@ -7,7 +7,9 @@ scripts and analysis code.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import torch
@@ -22,6 +24,38 @@ def resolve_device(name: str) -> torch.device:
             "CUDA was requested but torch.cuda.is_available() is False."
         )
     return torch.device(name)
+
+
+def save_config_snapshot(output_dir: Path, config_module: ModuleType) -> None:
+    """Serialize ``config.py``'s module-level constants to JSON.
+
+    Writes ``config_snapshot.json`` into ``output_dir`` so each training run
+    preserves the exact settings it was launched with. Values that are not
+    JSON-native (``Path``, ``tuple``) are converted to ``str`` / ``list``.
+    Names starting with ``_`` and imported modules/functions are excluded.
+    The write is best-effort: failures are reported as a warning and do not
+    abort training.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    snapshot: dict[str, object] = {}
+    for key, value in vars(config_module).items():
+        if not key.isupper() or key.startswith("_"):
+            continue
+        if isinstance(value, ModuleType):
+            continue
+        if isinstance(value, Path):
+            value = str(value)
+        elif isinstance(value, tuple):
+            value = list(value)
+        snapshot[key] = value
+
+    path = output_dir / "config_snapshot.json"
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(snapshot, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+    except OSError as exc:
+        print(f"Warning: could not write config snapshot to {path}: {exc}")
 
 
 def resolve_resume_path(
