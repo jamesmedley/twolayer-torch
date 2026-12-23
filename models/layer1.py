@@ -40,6 +40,10 @@ import torch
 from torch import Tensor, nn
 
 from config import (
+    LAYER1_ADAM_BETA1,
+    LAYER1_ADAM_BETA2,
+    LAYER1_ADAM_EPS,
+    LAYER1_ADAM_V_FLOOR,
     LAYER1_BETA_A,
     LAYER1_BETA_PHI,
     LAYER1_COMPLEX_WINDING,
@@ -59,7 +63,6 @@ from config import (
     LAYER1_SPARSE_PRIOR,
     LAYER1_STEP_A,
     LAYER1_STEP_PHI,
-    LAYER1_SWAP_REAL_IMAG,
     LAYER1_WINDING_K,
 )
 from . import ops
@@ -99,7 +102,6 @@ class Layer1Config:
     infer_init: str = LAYER1_INFER_INIT  # coefficient initialisation: 'correlation', 'random' or 'zeros'
     reset_phase_on_negative_a: bool = LAYER1_RESET_PHASE_ON_NEGATIVE_A  # reset phase to correlation angle when amplitude clamps at zero
 
-    swap_real_imag: bool = LAYER1_SWAP_REAL_IMAG  # swap Re/Im of Gram-Schmidt-projected basis
     eps: float = LAYER1_EPS  # epsilon for normalisation
     infer_conv_tol: float = LAYER1_INFER_CONV_TOL  # convergence exit tolerance
 
@@ -272,6 +274,16 @@ class Layer1(nn.Module):
                 )
         self.register_buffer("noise_weights", weights)
 
+        # Persistent Adam optimiser state for basis updates. Registered as
+        # buffers so they move with .to(device), are included in state_dict()
+        # for checkpoint save/restore, and persist across adapt_basis_ calls.
+        # adam_m_* are per-element first moments; adam_v is one second moment
+        # per atom; adam_t is the step count.
+        self.register_buffer("adam_m_real", torch.zeros(self.n_input_dims, self.n_features, dtype=dtype))
+        self.register_buffer("adam_m_imag", torch.zeros(self.n_input_dims, self.n_features, dtype=dtype))
+        self.register_buffer("adam_v", torch.zeros(self.n_features, dtype=dtype))
+        self.register_buffer("adam_t", torch.zeros((), dtype=torch.long))
+
         self.w_mask: Tensor | None = w_mask
 
         if self.config.spatial_amplitude_consistency and self.config.all_pairs_amplitude_consistency:
@@ -363,13 +375,6 @@ class Layer1(nn.Module):
         A = ops.normalise_complex_basis(self.A, eps=self.config.eps)
         self.A_real.copy_(A.real)
         self.A_imag.copy_(A.imag)
-
-    @torch.no_grad()
-    def swap_real_imag_(self) -> None:
-        """Swap the real and imaginary parameter blocks in place."""
-        real = self.A_real.clone()
-        self.A_real.copy_(self.A_imag)
-        self.A_imag.copy_(real)
 
     # ------------------------------------------------------------------
     # Shape and dtype validation
@@ -1341,25 +1346,13 @@ class Layer1(nn.Module):
     # Basis update
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def adapt_basis_(
-        self,
-        grad_A: Tensor,
-        eta: float,
-        n_frames: int,
-        *,
-        normalise: bool = True,
-        swap: bool | None = None,
-    ) -> Tensor:
-        """Apply one steepest-descent step to ``A`` then project onto the constraint manifold.
+    def adapt_basis_(self, grad_A: Tensor, eta: float, n_frames: int) -> None:
+        """Apply one tangent-projected Adam step to ``A`` then symmetrically
+        orthonormalise Re(A) and Im(A).
 
-        ``eta`` is passed through as the learning rate, so the existing
-        adaptive eta controller in ``train_layer1.py`` is unchanged.
-
-        Returns the maximum absolute update (pre-projection), which the
-        training loop uses for the adaptive ``eta`` schedule.
+        ``eta`` is the fixed Adam learning rate passed through from the
+        training loop. Roughly the maximum distance each atom moves per step.
         """
-        if swap is None:
-            swap = self.config.swap_real_imag
         if not torch.is_complex(grad_A):
             raise TypeError("grad_A must be a complex tensor.")
         if grad_A.shape != (self.n_input_dims, self.n_features):
@@ -1372,38 +1365,58 @@ class Layer1(nn.Module):
         if eta < 0:
             raise ValueError(f"eta must be non-negative, got {eta}.")
 
-        # Per-frame average gradient, then steepest-descent update
-        # (in place on A_real/A_imag).
-        grad = grad_A / float(n_frames)
-        update_real = eta * grad.real
-        update_imag = eta * grad.imag
-        self.A_real.sub_(update_real)
-        self.A_imag.sub_(update_imag)
-        step_max = max(
-            float(update_real.abs().max().item()),
-            float(update_imag.abs().max().item()),
-        )
+        eps = self.config.eps
+        u, v = self.A_real, self.A_imag
+        M = u.shape[0]
 
-        if normalise:
-            eps = self.config.eps
-            real = self.A_real
-            imag = self.A_imag
+        # Per-frame average gradient.
+        gr = grad_A.real / float(n_frames)
+        gi = grad_A.imag / float(n_frames)
 
-            # Gram-Schmidt: Im(A) <- Im(A) - Re(A) * <Re(A),Im(A)>/<Re(A),Re(A)>
-            denom = (real * real).sum(dim=0, keepdim=True).clamp(min=eps)
-            proj = (real * imag).sum(dim=0, keepdim=True) / denom
-            self.A_imag.copy_(imag - proj * real)
+        # Remove gradient components the constraints would undo anyway:
+        # radial (norm-changing) and cross (orthogonality-breaking) parts.
+        uu = (u * gr).sum(dim=0)          # (N,) radial component on u
+        vv = (v * gi).sum(dim=0)          # (N,) radial component on v
+        uv = 0.5 * ((u * gi).sum(dim=0) + (v * gr).sum(dim=0))  # (N,) cross
+        gr = gr - u * uu.unsqueeze(0) - v * uv.unsqueeze(0)
+        gi = gi - v * vv.unsqueeze(0) - u * uv.unsqueeze(0)
 
-            if swap:
-                self.swap_real_imag_()
+        # Adam moments persist across calls via registered buffers.
+        beta1 = LAYER1_ADAM_BETA1
+        beta2 = LAYER1_ADAM_BETA2
+        eps_adam = LAYER1_ADAM_EPS
+        v_floor = LAYER1_ADAM_V_FLOOR
 
-            # Renorm Re(A) and Im(A) separately to unit norm (per column).
-            rn = self.A_real.norm(dim=0, keepdim=True).clamp(min=eps)
-            im = self.A_imag.norm(dim=0, keepdim=True).clamp(min=eps)
-            self.A_real.div_(rn)
-            self.A_imag.div_(im)
+        self.adam_t += 1
+        t = int(self.adam_t.item())
 
-        return step_max
+        self.adam_m_real.mul_(beta1).add_(gr, alpha=1.0 - beta1)
+        self.adam_m_imag.mul_(beta1).add_(gi, alpha=1.0 - beta1)
+
+        # One second moment per atom: mean over M dims of squared gradient.
+        g2 = 0.5 * (gr.square() + gi.square()).mean(dim=0)  # (N,)
+        self.adam_v.mul_(beta2).add_(g2, alpha=1.0 - beta2)
+
+        # Bias-corrected second moment with floor to limit noise in weak atoms.
+        v_hat = self.adam_v / (1.0 - beta2 ** t)
+        v_hat = torch.maximum(v_hat, v_floor * v_hat.median())
+
+        # Per-atom scale: eta is roughly the max distance each atom moves.
+        scale = eta / ((2.0 * M * v_hat).sqrt() + eps_adam) / (1.0 - beta1 ** t)  # (N,)
+
+        u.sub_(self.adam_m_real * scale.unsqueeze(0))
+        v.sub_(self.adam_m_imag * scale.unsqueeze(0))
+
+        # Symmetric orthonormalisation (replaces Gram-Schmidt + swap + renorm).
+        u_n = u / u.norm(dim=0, keepdim=True).clamp(min=eps)
+        v_n = v / v.norm(dim=0, keepdim=True).clamp(min=eps)
+        s = u_n + v_n
+        d = u_n - v_n
+        s = s / s.norm(dim=0, keepdim=True).clamp(min=eps)
+        d = d / d.norm(dim=0, keepdim=True).clamp(min=eps)
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        u.copy_((s + d) * inv_sqrt2)
+        v.copy_((s - d) * inv_sqrt2)
 
     @torch.no_grad()
     def constrain_basis_with_mask_(self, b_mask: Tensor) -> None:
