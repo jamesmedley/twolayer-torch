@@ -89,12 +89,6 @@ def _parse_args() -> argparse.Namespace:
         help="Total number of basis-update iterations (one batch, one update per iteration).",
     )
     parser.add_argument(
-        "--anneal-iters",
-        type=int,
-        default=config.LAYER1_ANNEAL_ITERS,
-        help="Number of additional iterations at the reduced step target.",
-    )
-    parser.add_argument(
         "--batch-size",
         type=int,
         default=config.LAYER1_BATCH_SIZE,
@@ -122,19 +116,7 @@ def _parse_args() -> argparse.Namespace:
         "--eta",
         type=float,
         default=config.LAYER1_ETA,
-        help="Initial basis learning rate.",
-    )
-    parser.add_argument(
-        "--eta-target",
-        type=float,
-        default=config.LAYER1_ETA_TARGET,
-        help="Maximum basis-step target for the adaptive schedule.",
-    )
-    parser.add_argument(
-        "--anneal-factor",
-        type=float,
-        default=config.LAYER1_ETA_ANNEAL_FACTOR,
-        help="Multiplier applied to eta-target during annealing.",
+        help="Fixed Adam basis learning rate.",
     )
     parser.add_argument(
         "--seed",
@@ -381,8 +363,6 @@ def main() -> None:
     args = _parse_args()
     if args.total_iters <= 0:
         raise SystemExit("--total-iters must be positive.")
-    if args.anneal_iters < 0:
-        raise SystemExit("--anneal-iters must be non-negative.")
     if args.log_every <= 0:
         raise SystemExit("--log-every must be positive.")
     if args.save_every < 0:
@@ -687,29 +667,15 @@ def main() -> None:
                 f"(eta={eta:.3e})."
             )
 
-    phases = [(args.total_iters, args.eta_target)]
-    if args.anneal_iters > 0:
-        phases.append(
-            (args.anneal_iters, args.eta_target * args.anneal_factor)
-        )
-
-    iter_schedule: list[tuple[int, float]] = []
-    for phase_index, (n_iters, target) in enumerate(phases):
-        for _ in range(max(0, n_iters)):
-            iter_schedule.append((phase_index, target))
-
-    if not iter_schedule:
-        raise SystemExit("No training iterations configured.")
-
-    start_iter = min(start_iter, len(iter_schedule))
-    if start_iter == len(iter_schedule):
+    start_iter = min(start_iter, args.total_iters)
+    if start_iter == args.total_iters:
         print("Checkpoint already covers the full training schedule.")
         return
 
     print(
         f"Training M={whitening.M} inputs with {model.n_features} basis "
         f"functions: {args.batch_size} clips per iteration, "
-        f"{len(iter_schedule)} iterations."
+        f"{args.total_iters} iterations."
     )
     if args.all_pairs_amplitude_consistency:
         print(
@@ -814,15 +780,12 @@ def main() -> None:
     window_wind_clip_count = 0
     window_wind_k_hist = np.zeros(len(config.LAYER1_WINDING_K), dtype=np.int64)
 
-    for iter_index, (phase_index, target) in enumerate(iter_schedule):
-        if iter_index < start_iter:
-            continue
-
+    for iter_index in range(start_iter, args.total_iters):
         x = prefetcher.fetch()
         n_in_batch = x.shape[0]
         T = x.shape[1]
 
-        if iter_index + 1 < len(iter_schedule):
+        if iter_index + 1 < args.total_iters:
             prefetcher.prefetch(args.batch_size)
 
         # One batched inference for the whole batch, with the batch-start
@@ -1039,15 +1002,9 @@ def main() -> None:
                 grad_A = model.basis_gradient_from_z(x, z)
             else:
                 grad_A = model.basis_gradient(x, a, phi)
-        step_max = model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
+        model.adapt_basis_(grad_A, eta=eta, n_frames=n_in_batch * T)
         if args.circular_mask:
             model.constrain_basis_with_mask_(b_mask)
-        step_max_value = float(step_max)
-
-        if step_max_value > target:
-            eta *= 0.95
-        else:
-            eta *= 1.02
 
         batch_mean_energy = sum(e[0] for e in batch_energies) / len(batch_energies)
         for e in batch_energies:
@@ -1060,7 +1017,7 @@ def main() -> None:
         grad_A_mag = float(grad_A.abs().mean().item())
         window_grad_A_sum += grad_A_mag * n_in_batch
         window_grad_count += n_in_batch
-        if (iter_index + 1) % args.log_every == 0 or iter_index == len(iter_schedule) - 1:
+        if (iter_index + 1) % args.log_every == 0 or iter_index == args.total_iters - 1:
             mean_energy = float(np.mean(window_energies))
             mean_recon = window_recon_sum / window_clip_count
             mean_sparse = window_sparse_sum / window_clip_count
@@ -1151,11 +1108,10 @@ def main() -> None:
                     f"|grad_A|={grad_A_mag:.4g}"
                 )
             print(
-                f"phase {phase_index + 1} "
-                f"iteration {iter_index + 1}/{len(iter_schedule)}: "
+                f"iteration {iter_index + 1}/{args.total_iters}: "
                 f"energy/clip-frame={batch_mean_energy:.6f}, "
                 f"mean energy/clip-frame={mean_energy:.6f}, {terms_str}, "
-                f"eta={eta:.3e}, step_max={step_max_value:.4g}, "
+                f"eta={eta:.3e}, "
                 f"|grad_re|={grad_real_mag:.4g}, |grad_im|={grad_imag_mag:.4g}, "
                 f"elapsed={elapsed:.1f}s"
             )
@@ -1178,7 +1134,7 @@ def main() -> None:
             args.save_every > 0
             and (
                 (iter_index + 1) % args.save_every == 0
-                or iter_index == len(iter_schedule) - 1
+                or iter_index == args.total_iters - 1
             )
         )
         if should_save:

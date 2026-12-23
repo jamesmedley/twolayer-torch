@@ -252,6 +252,8 @@ class NpyImageWhiteningInput:
 
     def __getitem__(self, index: int) -> np.ndarray:
         """Return still ``index`` as ``(1, H, W)`` (memory-mapped)."""
-        return self.collection.load_one(index)[None, ...]
+        if hasattr(self.collection, "load_one"):
+            return self.collection.load_one(index)[None, ...]
+        return np.asarray(self.collection[index])[None, ...]
 
 

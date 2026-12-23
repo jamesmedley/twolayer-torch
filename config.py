@@ -41,7 +41,7 @@ WHITENING_PATCHES_PER_CROP = 20
 # Layer 1: complex basis A
 # ---------------------------------------------------------------------------
 LAYER1_N_FEATURES = PATCH_SIZE**2    # overcomplete basis = patch size squared
-LAYER1_LAMBDA_A = 10.0               # Cauchy sparsity weight
+LAYER1_LAMBDA_A = 30.0               # Cauchy sparsity weight
 LAYER1_BETA_A = 0.5                  # adjacent-frame slowness weight (energy uses an extra 0.5)
 LAYER1_BETA_PHI = 100.0                # phase-linearity weight (gated by --phase-linearity; off by default)
 
@@ -54,7 +54,6 @@ LAYER1_LAMBDA_SPATIAL = 100000.0        # pixel-overlap-weighted spatial amplitu
 # average amplitude disagreement, so this scale is comparable to beta_a. Tune per objective.
 
 LAYER1_SIGMA_SP_A = 1             # Cauchy/Laplace sparsity scale for amplitude sparsity
-LAYER1_SWAP_REAL_IMAG = True         # Swaps Re/Im of the Gram-Schmidt-projected basis; phases must be transformed as phi' = pi/2 - phi to leave the reconstruction unchanged.
 LAYER1_EPS = 1e-12
 
 # ---------------------------------------------------------------------------
@@ -88,14 +87,19 @@ LAYER1_INFER_CONV_TOL = 1e-4
 # Layer 1 training
 # ---------------------------------------------------------------------------
 LAYER1_TOTAL_ITERS = 10000        # total basis-update iterations 
-LAYER1_ANNEAL_ITERS = 1000        # extra iterations at the reduced step target
-LAYER1_BATCH_SIZE = 128          # clips per basis update; one basis update per batch
-LAYER1_ETA = 1e-4
-LAYER1_ETA_TARGET = 0.05
-LAYER1_ETA_ANNEAL_FACTOR = 0.25
-LAYER1_LOG_EVERY = 16           # log every N basis-update iterations
+LAYER1_BATCH_SIZE = 128           # clips per basis update; one basis update per batch
+LAYER1_ETA = 0.1                  # fixed Adam learning rate for basis updates
+LAYER1_LOG_EVERY = 16             # log every N basis-update iterations
 LAYER1_SAVE_EVERY = 16            # save checkpoint every N basis-update iterations
 SEED = 42
+
+# ---------------------------------------------------------------------------
+# Layer 1: Adam basis optimiser
+# ---------------------------------------------------------------------------
+LAYER1_ADAM_BETA1 = 0.9      # Adam first-moment decay rate
+LAYER1_ADAM_BETA2 = 0.99     # Adam second-moment decay rate
+LAYER1_ADAM_EPS = 1e-8       # Adam epsilon for numerical stability
+LAYER1_ADAM_V_FLOOR = 0.01   # Floor factor for per-atom second moment (limits noise in weak atoms)
 
 # ---------------------------------------------------------------------------
 # Sliding-window video generation (Layer 1 sliding mode)
